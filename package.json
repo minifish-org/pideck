@@ -28,9 +28,9 @@
     "sign:update": "node scripts/sign-update.mjs"
   },
   "dependencies": {
-    "@earendil-works/chord": "1.5.2",
-    "@earendil-works/pi-ai": "1.5.2",
-    "@earendil-works/pi-durable": "1.5.2",
+    "@earendil-works/chord": "1.7.0",
+    "@earendil-works/pi-ai": "1.7.0",
+    "@earendil-works/pi-durable": "1.7.0",
     "diff": "9.0.0",
     "node-pty": "1.1.0"
   },
@@ -123,9 +123,6 @@
     "publish": null
   },
   "overrides": {
-    "minimatch@>=7.0.0 <11.0.9": "11.0.9",
-    "@earendil-works/chord@1.5.2": {
-      "react": "$react"
-    }
+    "minimatch@>=7.0.0 <11.0.9": "11.0.9"
   }
 }

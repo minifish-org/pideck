@@ -94,7 +94,7 @@ export async function advanceReleasedQueue(tx: Tx, conversation: Conversation) {
   const live = await tx.doc(LiveDoc, conversation.id);
   const inbox = await tx.doc(InboxDoc, conversation.id);
   delete held.resume;
-  if (!live.run && inbox.items.some(item => item.mode !== "write")) await conversation.submit(tx, { type: "continue" });
+  if (!live.run && inbox.items.some(item => item.mode !== "write")) await conversation.admit(tx, { type: "continue" });
 }
 
 export async function finishQueueEdit(tx: Tx, conversation: Conversation, identity: EditIdentity, text?: string) {
@@ -133,7 +133,7 @@ export async function discardQueueEdit(tx: Tx, conversationId: ConversationId) {
 
 export async function submitQueuedInput(tx: Tx, conversation: Conversation, draft: InputSubmissionDraft) {
   const held = await tx.doc(QueueEditDoc, conversation.id);
-  if (!held.edit) return conversation.submit(tx, draft);
+  if (!held.edit) return conversation.admit(tx, draft);
   const live = await tx.doc(LiveDoc, conversation.id);
   if (draft.whenBusy === "reject" && live.run) throw new ConversationBusy(conversation.id);
   if (draft.whenIdle === "reject" && !live.run) throw new ConversationIdle(conversation.id);
@@ -144,7 +144,7 @@ export async function submitQueuedInput(tx: Tx, conversation: Conversation, draf
   held.order = queueItems((await tx.doc(InboxDoc, conversation.id)).items, held).map(item => item.id);
   const mode = draft.whenBusy === "steer" ? "steer" : "followUp";
   if (mode === "steer" && held.edit.mode === "followUp") {
-    const id = await conversation.submit(tx, draft);
+    const id = await conversation.admit(tx, draft);
     held.order.push(id);
     return id;
   }

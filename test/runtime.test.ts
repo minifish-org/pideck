@@ -11,7 +11,7 @@ import { fileURLToPath } from "node:url";
 import { getSystemMessageText } from "@earendil-works/pi-ai";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
-import { createRegistry, defineExtension, defineTask, GenerationTask, Harness, hook, LiveDoc, runEndTask } from "@earendil-works/pi-durable";
+import { createRegistry, defineExtension, defineTask, GenerationTask, Harness, hook, LiveDoc, hookTask } from "@earendil-works/pi-durable";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { ChatView, Selection, StartChat } from "../src/shared/api.js";
@@ -149,6 +149,14 @@ test("native provider catalog and host credentials determine model availability"
     const models = await runtime.listModels();
     assert.ok(runtime.models.getProviders().length > 20);
     assert.ok(models.some(model => model.provider === "google" && model.contextWindow));
+    for (const provider of ["openai", "azure", "openai-codex"]) {
+      for (const id of ["gpt-6.2-astra", "gpt-6.2-sol"]) {
+        const model = models.find(candidate => candidate.provider === provider && candidate.id === id);
+        assert.ok(model, `${provider}/${id} is missing from the native catalog`);
+        assert.ok(model.thinking.includes("medium"));
+        assert.ok(!model.thinking.includes("off"));
+      }
+    }
     assert.equal(await hasOpenAI(), true);
     delete process.env.OPENAI_API_KEY;
     assert.equal(await hasOpenAI(), false);
@@ -551,7 +559,7 @@ test("an afterRun clock reconstructs the new Continue admission after inputs cle
   });
   const registry = createRegistry();
   const extension = defineExtension({ name: "run-clock", tasks: [waitTask],
-    hooks: [hook(GenerationTask, { afterRun: () => ({ tasks: [runEndTask(waitTask, null)] }) })] });
+    hooks: [hook(GenerationTask, { afterRun: () => ({ tasks: [hookTask(waitTask, null)] }) })] });
   registry.install(extension);
   const open = async () => Harness.open(await openNodeSqliteStorage(join(root, "native.sqlite")), { models, registry }, BACKGROUND_CONTEXT);
   let harness = await open();
@@ -573,7 +581,7 @@ test("an afterRun clock reconstructs the new Continue admission after inputs cle
     const requestId = randomUUID();
     const startedAt = Date.now();
     const id = await conversation.commit(async tx => {
-      const submissionId = await conversation.submit(tx, { type: "continue", requestId });
+      const submissionId = await conversation.admit(tx, { type: "continue", requestId });
       await tx.appendEntry(conversation.id, { kind: continueEntryKind, data: { requestId, startedAt } });
       return submissionId;
     }, BACKGROUND_CONTEXT);

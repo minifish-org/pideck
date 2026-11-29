@@ -53,7 +53,7 @@ export const reviewWrites = wrapTool(createWriteTool(), tool => ({
       },
     });
     const result = await tool.execute(args, { ...api, env: reviewEnv }, context);
-    if (!change || result.isError) return result;
+    if (result.kind || !change || result.isError) return result;
     const path = relative(env.cwd, change.path).split(sep).join("/");
     if (!path || /[\r\n\t]/.test(path)) return result;
     const patch = createTwoFilesPatch(

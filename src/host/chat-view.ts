@@ -224,9 +224,10 @@ export function chatProjection() {
       const position = tools.get(slot.callId);
       const existing = position && messages[position.message].blocks[position.block];
       if (existing?.type === "tool" && (existing.status === "done" || existing.status === "error")) continue;
+      const status = slot.status === "sleeping" || slot.status === "waiting" ? "pending" : slot.status;
       const tool: ToolBlock = {
         ...(existing?.type === "tool" ? existing : { type: "tool", id: slot.callId, name: slot.name }),
-        status: slot.unoffered || (slot.status === "done" && slot.entry === undefined) ? "error" : slot.status,
+        status: slot.unoffered || (status === "done" && slot.entry === undefined) ? "error" : status,
       };
       const task = slot.taskId === undefined ? undefined : graph?.tasks[String(slot.taskId)];
       if (task?.conversationId === view.conversation.id && task.kind === "pi.tool" && task.state.status !== "completing"

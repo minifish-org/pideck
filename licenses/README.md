@@ -12,12 +12,12 @@ without network access during builds. A dependency update does not inherit an
 old supplement automatically. The text files in this directory are copied
 verbatim from the recorded upstream sources:
 
-- **Pi 1.5.2:** the MIT license from release commit
-  [`b4afdddf44e059c67ccf5097e5317d913521b470`](https://github.com/earendil-works/pi/blob/b4afdddf44e059c67ccf5097e5317d913521b470/LICENSE).
+- **Pi 1.7.0:** the MIT license from release commit
+  [`fb0fe823539f6d04850f6e34748c01f01f212e1f`](https://github.com/earendil-works/pi/blob/fb0fe823539f6d04850f6e34748c01f01f212e1f/LICENSE).
   This supplies the repository-root license omitted by the chord, pi-ai,
   pi-durable, pi-codemode, pi-telemetry and pi-schema npm packages. The schema
   package's separate TypeBox license is also collected from its installed
-  `LICENSES` directory.
+  `THIRD_PARTY_NOTICES/typebox-LICENSE` file.
 - **Standard Webhooks 1.1.1:** the libraries' MIT license from npm's recorded
   `gitHead`,
   [`b4d2c14fc5b4ccff3ff271e3b087dff812254c59/libraries/LICENSE`](https://github.com/standard-webhooks/standard-webhooks/blob/b4d2c14fc5b4ccff3ff271e3b087dff812254c59/libraries/LICENSE).

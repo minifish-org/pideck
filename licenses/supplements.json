@@ -1,39 +1,39 @@
 {
-  "@earendil-works/chord@1.5.2": {
+  "@earendil-works/chord@1.7.0": {
     "license": "MIT",
-    "file": "pi-1.5.2-MIT.txt",
-    "source": "https://github.com/earendil-works/pi/blob/b4afdddf44e059c67ccf5097e5317d913521b470/LICENSE",
-    "sha256": "0457f5bcec3b3b211605dfb5d1a49042fd638f3686a410fe099c24a25af13c48"
+    "file": "pi-1.7.0-MIT.txt",
+    "source": "https://github.com/earendil-works/pi/blob/fb0fe823539f6d04850f6e34748c01f01f212e1f/LICENSE",
+    "sha256": "4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7"
   },
-  "@earendil-works/pi-ai@1.5.2": {
+  "@earendil-works/pi-ai@1.7.0": {
     "license": "MIT",
-    "file": "pi-1.5.2-MIT.txt",
-    "source": "https://github.com/earendil-works/pi/blob/b4afdddf44e059c67ccf5097e5317d913521b470/LICENSE",
-    "sha256": "0457f5bcec3b3b211605dfb5d1a49042fd638f3686a410fe099c24a25af13c48"
+    "file": "pi-1.7.0-MIT.txt",
+    "source": "https://github.com/earendil-works/pi/blob/fb0fe823539f6d04850f6e34748c01f01f212e1f/LICENSE",
+    "sha256": "4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7"
   },
-  "@earendil-works/pi-durable@1.5.2": {
+  "@earendil-works/pi-durable@1.7.0": {
     "license": "MIT",
-    "file": "pi-1.5.2-MIT.txt",
-    "source": "https://github.com/earendil-works/pi/blob/b4afdddf44e059c67ccf5097e5317d913521b470/LICENSE",
-    "sha256": "0457f5bcec3b3b211605dfb5d1a49042fd638f3686a410fe099c24a25af13c48"
+    "file": "pi-1.7.0-MIT.txt",
+    "source": "https://github.com/earendil-works/pi/blob/fb0fe823539f6d04850f6e34748c01f01f212e1f/LICENSE",
+    "sha256": "4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7"
   },
-  "@earendil-works/pi-codemode@1.5.2": {
+  "@earendil-works/pi-codemode@1.7.0": {
     "license": "MIT",
-    "file": "pi-1.5.2-MIT.txt",
-    "source": "https://github.com/earendil-works/pi/blob/b4afdddf44e059c67ccf5097e5317d913521b470/LICENSE",
-    "sha256": "0457f5bcec3b3b211605dfb5d1a49042fd638f3686a410fe099c24a25af13c48"
+    "file": "pi-1.7.0-MIT.txt",
+    "source": "https://github.com/earendil-works/pi/blob/fb0fe823539f6d04850f6e34748c01f01f212e1f/LICENSE",
+    "sha256": "4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7"
   },
-  "@earendil-works/pi-telemetry@1.5.2": {
+  "@earendil-works/pi-telemetry@1.7.0": {
     "license": "MIT",
-    "file": "pi-1.5.2-MIT.txt",
-    "source": "https://github.com/earendil-works/pi/blob/b4afdddf44e059c67ccf5097e5317d913521b470/LICENSE",
-    "sha256": "0457f5bcec3b3b211605dfb5d1a49042fd638f3686a410fe099c24a25af13c48"
+    "file": "pi-1.7.0-MIT.txt",
+    "source": "https://github.com/earendil-works/pi/blob/fb0fe823539f6d04850f6e34748c01f01f212e1f/LICENSE",
+    "sha256": "4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7"
   },
-  "@earendil-works/pi-schema@1.5.2": {
+  "@earendil-works/pi-schema@1.7.0": {
     "license": "MIT",
-    "file": "pi-1.5.2-MIT.txt",
-    "source": "https://github.com/earendil-works/pi/blob/b4afdddf44e059c67ccf5097e5317d913521b470/LICENSE",
-    "sha256": "0457f5bcec3b3b211605dfb5d1a49042fd638f3686a410fe099c24a25af13c48"
+    "file": "pi-1.7.0-MIT.txt",
+    "source": "https://github.com/earendil-works/pi/blob/fb0fe823539f6d04850f6e34748c01f01f212e1f/LICENSE",
+    "sha256": "4780a6e9d4b2213784027092b8f305d49059728495fab1ddb93f3c6fb8b283c7"
   },
   "standardwebhooks@1.1.1": {
     "license": "MIT",

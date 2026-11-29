@@ -429,7 +429,7 @@ export class Runtime {
     // The mapping must exist before the admitted run can resolve its tool
     // environment. Keep it hidden until Durable confirms the admission.
     await conversation.commit(async tx => {
-      await conversation.submit(tx, chatSubmission(input));
+      await conversation.admit(tx, chatSubmission(input));
       this.requireProject(projectId);
       this.metadata.createSession(projectId, conversation.id, firstSessionTitle(input.text), { startId: requestId });
     }, context);
@@ -652,7 +652,7 @@ export class Runtime {
         if (await tx.latestEntryId(conversation.id) !== tail) throw new Error("The conversation changed. Try continuing again.");
         if (!queuedInput && last?.role !== "user" && last?.role !== "toolResult") throw new Error("There is no unfinished response to continue.");
         await configure(tx, conversation.id, { model: { provider: model.provider, modelId: model.id }, thinkingLevel: thinking });
-        await conversation.submit(tx, { type: "continue", requestId: input.requestId });
+        await conversation.admit(tx, { type: "continue", requestId: input.requestId });
         // Native continue has no model message. This display-free receipt links
         // its settlement and admission time to the eventual final answer.
         await tx.appendEntry(conversation.id, { kind: continueEntryKind, data: { requestId: input.requestId, startedAt: Date.now() } });
