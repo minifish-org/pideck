@@ -13,9 +13,9 @@ const run = promisify(execFile);
 const projectDirectory = fileURLToPath(new URL("..", import.meta.url));
 export const sparkleVersion = "2.10.1";
 const sparkleChecksum = "1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27";
-const electronVersion = "45.3.4";
-// Official artifacts.electronjs.org/headers/dist/v45.3.4/SHASUMS256.txt.
-const headerChecksum = "8ca1baba449ec91f78d75290ffc3533d8a2dc13bd9a2257f08828ac4835bde5f";
+const electronVersion = "45.5.0";
+// Official artifacts.electronjs.org/headers/dist/v45.5.0/SHASUMS256.txt.
+const headerChecksum = "6b1293280e4edd9a106ca34e22ffeb1c5cadeee5b474c5ac8b180fbf20eac81d";
 const napiVersion = 8;
 const minimumSystemVersion = "14.0";
 const frameworkPath = "Frameworks/Sparkle.framework";
