@@ -25,6 +25,13 @@ export function workspaceTitle(project?: { name: string }, session?: { title: st
   return [session && clean(session.title), project && clean(project.name), "Pideck"].filter(Boolean).join(" — ");
 }
 
+export function workspaceCloseFailure(result: Exclude<HostCloseResult, { status: "graceful" }>): string {
+  if (result.status === "failed") return result.message;
+  return result.reason === "timeout"
+    ? "The workspace did not close before the shutdown timeout."
+    : "Pideck could not deliver a shutdown message to the workspace.";
+}
+
 type WorkspaceProcess = {
   on(event: "message", listener: (message: FromHost) => void): unknown;
   once(event: "exit", listener: (code: number) => void): unknown;

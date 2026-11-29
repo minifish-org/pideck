@@ -276,6 +276,31 @@ test('cleanup after host recovery succeeds when the OS already reclaimed the run
   } finally { await f.close(); }
 });
 
+test('a missing runtime marker does not block session deletion or workspace shutdown', { skip: process.platform === 'win32' }, async () => {
+  const f = await fixture();
+  const runtimes: string[] = [];
+  try {
+    for (const id of ['1', '2']) {
+      const env = await f.automation.environment('project', id, f.projectDirectory);
+      await f.call(env, ['open']);
+      const { runtime } = (await f.calls()).at(-1)!;
+      runtimes.push(runtime);
+      await rm(join(runtime, '.owner'));
+      await writeFile(join(runtime, 'unowned-file'), id);
+    }
+    await f.reopen();
+    await f.automation.closeConversation('1');
+    assert.equal(f.automation.outputDirectory('project', '1'), undefined);
+    assert.ok(f.automation.outputDirectory('project', '2'));
+    await f.automation.closeAll();
+    assert.deepEqual((await readdir(f.stateDirectory)).filter(name => name !== '.owner'), []);
+    assert.deepEqual(await Promise.all(runtimes.map(runtime => readFile(join(runtime, 'unowned-file'), 'utf8'))), ['1', '2']);
+  } finally {
+    await Promise.all(runtimes.map(runtime => rm(runtime, { recursive: true, force: true })));
+    await f.close();
+  }
+});
+
 async function savedElectronProfile(f: Awaited<ReturnType<typeof fixture>>, env: Record<string, string>) {
   const directory = join(env.PATH.split(delimiter)[0], '..');
   const descriptor = join(directory, 'cli.json');

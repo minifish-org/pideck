@@ -19,6 +19,8 @@ type Profile = { directory: string; descriptor: string; value: AutomationProfile
 const hash = (value: string) => createHash('sha256').update(value).digest('hex').slice(0, 24);
 const quote = (value: string) => `'${value.replaceAll("'", "'\\''")}'`;
 const unavailable = 'Bundled browser tools are unavailable. Rebuild or reinstall Pideck before browser verification.';
+const runtimeRoot = process.platform === 'win32' ? tmpdir() : '/tmp';
+const runtimePrefix = 'pideck-browser-';
 
 async function ownedDirectory(path: string) {
   await mkdir(path, { recursive: true, mode: 0o700 });
@@ -114,21 +116,15 @@ export class Automation {
     if (!profile) {
       const directory = join(this.options.stateDirectory, hash(`${projectId}/${conversationId}`));
       await ownedDirectory(directory);
-      // Keep Unix socket paths below macOS's limit, even for a long app-data path.
-      const runtime = await mkdtemp(join(process.platform === 'win32' ? tmpdir() : '/tmp', 'pideck-browser-'));
-      await writeFile(join(runtime, '.owner'), this.owner, { mode: 0o600 });
       const value: AutomationProfile = { schema: 1, owner: this.owner, projectId, conversationId, projectDirectory,
-        ...this.paths!, home: join(directory, 'home'), output: join(directory, 'output'), runtime,
+        ...this.paths!, home: join(directory, 'home'), output: join(directory, 'output'), runtime: await this.createRuntime(),
         session: `pideck-${hash(`${this.owner}/${projectId}/${conversationId}`)}` };
       profile = { directory, descriptor: join(directory, 'cli.json'), value };
       this.profiles.set(conversationId, profile);
+    } else if (!await this.ownsRuntime(profile.value.runtime)) {
+      profile.value.runtime = await this.createRuntime();
     }
     profile.value.projectDirectory = projectDirectory;
-    await this.requireRuntime(profile.value.runtime).catch(async error => {
-      if (error.code !== 'ENOENT') throw error;
-      profile.value.runtime = await mkdtemp(join(process.platform === 'win32' ? tmpdir() : '/tmp', 'pideck-browser-'));
-      await writeFile(join(profile.value.runtime, '.owner'), this.owner, { mode: 0o600 });
-    });
     await Promise.all([ownedDirectory(profile.value.home), ownedDirectory(profile.value.output), ownedDirectory(join(profile.directory, 'bin'))]);
     const configDirectory = join(profile.value.home, '.playwright');
     await ownedDirectory(configDirectory);
@@ -150,19 +146,29 @@ export class Automation {
     return profile;
   }
 
-  private async requireRuntime(runtime: string, allowMissing = false) {
-    const parent = process.platform === 'win32' ? tmpdir() : '/tmp';
-    if (dirname(runtime) !== parent || !basename(runtime).startsWith('pideck-browser-')) throw new Error(unavailable);
-    const entry = await lstat(runtime).catch(error => {
-      if (allowMissing && error.code === 'ENOENT') return undefined;
-      throw error;
-    });
-    if (entry && (!entry.isDirectory() || await readFile(join(runtime, '.owner'), 'utf8') !== this.owner)) throw new Error(unavailable);
+  private async createRuntime() {
+    // Keep Unix socket paths below macOS's limit, even for a long app-data path.
+    const runtime = await mkdtemp(join(runtimeRoot, runtimePrefix));
+    await writeFile(join(runtime, '.owner'), this.owner, { mode: 0o600 });
+    return runtime;
   }
 
-  private async cli(profile: Profile, args: string[], cwd: string, signal: AbortSignal) {
+  private async ownsRuntime(runtime: string): Promise<boolean> {
+    if (dirname(runtime) !== runtimeRoot || !basename(runtime).startsWith(runtimePrefix)) throw new Error(unavailable);
+    const marker = join(runtime, '.owner');
+    try {
+      if (!(await lstat(runtime)).isDirectory() || !(await lstat(marker)).isFile()
+        || await readFile(marker, 'utf8') !== this.owner) throw new Error('Browser session ownership changed.');
+      return true;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+      throw error;
+    }
+  }
+
+  private async cli(profile: AutomationProfile, args: string[], cwd: string, signal: AbortSignal) {
     return execute(this.paths!.node, [this.paths!.cli, ...args], {
-      cwd, env: cliEnvironment(profile.value, shellEnvironment()), signal, timeout: 5_000, maxBuffer: 1024 * 1024, windowsHide: true,
+      cwd, env: cliEnvironment(profile, shellEnvironment()), signal, timeout: 5_000, maxBuffer: 1024 * 1024, windowsHide: true,
     });
   }
 
@@ -179,27 +185,42 @@ export class Automation {
     await this.preparing.get(conversationId);
     const profile = this.profiles.get(conversationId);
     if (!profile || !this.paths) return;
-    // Upstream monitors Unix socket removal and exits its daemon. Still inspect
-    // the private registry when the OS has already reclaimed this directory.
-    await this.requireRuntime(profile.value.runtime, true);
+    const verifyProfile = async () => {
+      const stored = JSON.parse(await readFile(profile.descriptor, 'utf8')) as AutomationProfile;
+      const identity = ['schema', 'owner', 'projectId', 'conversationId', 'home', 'runtime', 'output'] as const;
+      if (identity.some(key => stored[key] !== profile.value[key])) throw new Error('Browser session ownership changed.');
+    };
+    await verifyProfile();
+    const runtime = profile.value.runtime;
+    const owned = await this.ownsRuntime(runtime);
+    // Temporary directories and their markers can disappear independently. The
+    // owned CLI home still has the registry, including existing socket paths.
+    const cleanupRuntime = owned ? runtime : await mkdtemp(join(runtimeRoot, runtimePrefix));
+    try {
+      await this.closeBrowsers({ ...profile.value, runtime: cleanupRuntime }, profile.directory);
+    } finally {
+      if (!owned) await rm(cleanupRuntime, { recursive: true, force: true });
+    }
+    await verifyProfile();
+    if (owned && await this.ownsRuntime(runtime)) await rm(runtime, { recursive: true, force: true });
+    await rm(profile.directory, { recursive: true });
+    this.profiles.delete(conversationId);
+  }
+
+  private async closeBrowsers(profile: AutomationProfile, directory: string) {
     const signal = AbortSignal.timeout(6_000);
-    const list = JSON.parse((await this.cli(profile, ['list', '--all', '--json'], profile.directory, signal)).stdout) as {
+    const list = JSON.parse((await this.cli(profile, ['list', '--all', '--json'], directory, signal)).stdout) as {
       browsers: { workspace?: string }[];
     };
     if (!Array.isArray(list.browsers)) throw new Error('Browser sessions could not be inspected.');
+    if (!list.browsers.length) return;
     // Without a .playwright workspace, upstream reports a package-root hash,
     // not a directory. A neutral owned cwd selects that same native fallback.
     const workspaces = new Set(list.browsers.map(browser => browser.workspace && isAbsolute(browser.workspace)
-      ? browser.workspace : profile.directory));
+      ? browser.workspace : directory));
     for (const cwd of workspaces) await this.cli(profile, ['close-all'], cwd, signal);
-    const remaining = JSON.parse((await this.cli(profile, ['list', '--all', '--json'], profile.directory, signal)).stdout) as { browsers?: unknown[] };
+    const remaining = JSON.parse((await this.cli(profile, ['list', '--all', '--json'], directory, signal)).stdout) as { browsers?: unknown[] };
     if (!Array.isArray(remaining.browsers) || remaining.browsers.length) throw new Error('A browser session could not be closed.');
-    const stored = JSON.parse(await readFile(profile.descriptor, 'utf8')) as AutomationProfile;
-    if (['schema', 'owner', 'projectId', 'conversationId', 'home', 'runtime', 'output'].some(key =>
-      stored[key as keyof AutomationProfile] !== profile.value[key as keyof AutomationProfile])) throw new Error('Browser session ownership changed.');
-    await rm(profile.value.runtime, { recursive: true, force: true });
-    await rm(profile.directory, { recursive: true });
-    this.profiles.delete(conversationId);
   }
 
   async closeProject(projectId: string) {

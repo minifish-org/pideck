@@ -48,6 +48,8 @@ test("declining an update restart keeps current work running and permits a later
 test("flush or non-graceful host shutdown prevents installation and restores the current app", async () => {
   for (const failure of ["flush", "forced", "failed"] as const) {
     const { events, actions } = fixture();
+    let reported: unknown;
+    actions.failed = error => { reported = error; };
     if (failure === "flush") actions.flush = async () => { throw new Error("Disk unavailable"); };
     const updater = new UpdateInstallation({ ...actions, closeHost: async () => {
       events.push("closed");
@@ -55,6 +57,8 @@ test("flush or non-graceful host shutdown prevents installation and restores the
         : { status: "failed", reason: "cleanup-failed", message: "Disk unavailable" };
     } });
     await updater.request();
+    assert.ok(reported instanceof Error);
+    assert.equal(reported.message, failure === "forced" ? "The workspace did not close before the shutdown timeout." : "Disk unavailable");
     assert.ok(!events.includes("installed"));
     assert.equal(events.includes("recovered"), failure !== "flush");
     assert.equal(events.at(-1), "unsealed");

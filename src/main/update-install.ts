@@ -1,4 +1,5 @@
 import type { HostCloseResult } from "../shared/transport";
+import { workspaceCloseFailure } from "./native-workspace";
 
 type Installation = {
   seal(): void;
@@ -50,7 +51,7 @@ export class UpdateInstallation {
       if (this.invalidated) return;
       this.hostClosed = true;
       const closed = await this.actions.closeHost();
-      if (closed.status !== "graceful") throw new Error("The workspace could not close safely. The update was not installed.");
+      if (closed.status !== "graceful") throw new Error(workspaceCloseFailure(closed));
       if (this.invalidated) return;
       this.installing = true;
       if (!this.actions.install()) throw new Error("The prepared update is no longer available.");

@@ -14,7 +14,7 @@ import { minimumWindow, openWindowState } from "./window-state";
 import { appearanceBackground, appearanceDocument, openAppearance } from "./appearance";
 import { externalMessageUrl } from "../shared/message-links";
 import type { DesktopContext, DesktopNavigation, Project, Selection, Session } from "../shared/api";
-import { projectArguments, workspaceTitle } from "./native-workspace";
+import { projectArguments, workspaceCloseFailure, workspaceTitle } from "./native-workspace";
 import { QuitGuard, workspaceInterruptionPrompt, type InterruptionAction } from "./workspace-interruption";
 import { createNativeNotifications } from "./native-notifications";
 import { activityNotificationLaunchId } from "./activity-notifications";
@@ -168,7 +168,7 @@ function shutdownHost() {
   // Termination is therefore also an installation boundary, even when this
   // particular Quit was not initiated by the updater's relaunch callback.
   void Promise.all(pending).then(([closed]) => {
-    if (closed.status !== "graceful") throw new Error("The workspace could not close safely. Pideck will stay open.");
+    if (closed.status !== "graceful") throw new Error(`${workspaceCloseFailure(closed)}\n\nPideck will stay open.`);
     finish();
   }).catch(async error => {
     exiting = false;
