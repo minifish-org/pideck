@@ -1,3 +1,6 @@
 # Test-only queue-edit identifier, not a provider credential. Ignore this exact
 # historical finding; new matches in this file and other rules remain enabled.
 efccab672ad0e9c303cbdbc8ed962282bbf130ff:test/drafts.test.ts:generic-api-key:7
+
+# Synthetic queue-edit UUID in the Pi 1.5.0 compatibility fixture.
+42120a00380a0ee40e6e0733ffce8e711cfacb16:test/fixtures/pi-1.5.0.json:generic-api-key:39
