@@ -23,6 +23,7 @@ export type Session = {
 };
 
 export type Selection = { projectId: string; sessionId: string };
+export type SessionUsageItem = { kind: "model" | "tool"; name: string; tokens: number; estimatedUsd: number };
 export type DesktopNavigation = { id: number; project: Project; session?: Session; showResult?: true };
 export type DesktopContext = { projectId?: string; sessionId?: string; viewing: boolean };
 export type SessionActivity = Selection & {
@@ -38,6 +39,7 @@ export type ModelRef = { provider: string; id: string };
 export type Thinking = "off" | "minimal" | "low" | "medium" | "high" | "xhigh" | "max";
 export type ModelOption = ModelRef & {
   name: string;
+  providerName: string;
   thinking: Thinking[];
   configured: boolean;
   supportsImages: boolean;
@@ -163,6 +165,7 @@ export type Commands = {
   "project:open": [undefined, Project | null];
   "project:remove": [{ projectId: string }, RemovalResult | null];
   "session:list": [{ projectId: string }, Session[]];
+  "session:usage": [Selection, SessionUsageItem[]];
   "session:watch-activity": [{ subscriptionId: string }, void];
   "session:unwatch-activity": [{ subscriptionId: string }, void];
   "session:read-activity": [Selection & { taskId: number }, void];
@@ -193,6 +196,7 @@ export type Commands = {
   "chat:queue-edit-finish": [QueueEditRef & { text?: string }, void];
   "chat:queue-update": [QueuedInputRef & QueueUpdate, void];
   "chat:cancel": [Selection, void];
+  "chat:compact": [Selection & { instructions?: string }, "compacted" | "nothing" | "stale" | "cancelled"];
   "chat:continue": [Selection & { requestId: string; model?: ModelRef; thinking?: Thinking }, void];
   "chat:task-cancel": [Selection & { taskId: number }, void];
   "chat:fork": [Selection & { entryId: number; title?: string }, Session];

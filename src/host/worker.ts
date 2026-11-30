@@ -166,6 +166,8 @@ async function handle(request: HostRequest): Promise<unknown> {
       return runtime.writeDraftImages(payload);
     case "session:list":
       return runtime.listSessions(payload.projectId);
+    case "session:usage":
+      return runtime.sessionUsage(payload);
     case "session:watch-activity": {
       activityWatches.get(owner)?.dispose();
       const { subscriptionId } = payload;
@@ -232,6 +234,8 @@ async function handle(request: HostRequest): Promise<unknown> {
       return runtime.updateQueuedInput(payload);
     case "chat:cancel":
       return runtime.cancel(payload);
+    case "chat:compact":
+      return runtime.compact(payload);
     case "chat:continue":
       return runtime.continue(payload);
     case "chat:task-cancel":
@@ -360,7 +364,8 @@ port.on("message", ({ data }: { data: ToHost }) => {
       return result.promise;
     } : undefined);
     opening = Runtime.open(data.dataDir, {}, undefined, credentials, () => process.exit(1), data.lifetimeId, data.closedWindows,
-      data.automationDirectory ? { resourcesDirectory: data.automationDirectory, stateDirectory: join(data.dataDir, "automation") } : undefined);
+      data.automationDirectory ? { resourcesDirectory: data.automationDirectory, stateDirectory: join(data.dataDir, "automation") } : undefined,
+      data.appVersion);
     void opening.then(opened => {
       runtime = opened;
       if (closing) return;

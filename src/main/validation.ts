@@ -88,6 +88,7 @@ const validators = {
   "project:open": empty,
   "project:remove": (value) => object(value) && project(value),
   "session:list": (value) => object(value) && project(value),
+  "session:usage": (value) => object(value) && selection(value),
   "session:watch-activity": (value) => object(value) && match(value.subscriptionId, id),
   "session:unwatch-activity": (value) => object(value) && match(value.subscriptionId, id),
   "session:read-activity": (value) => object(value) && selection(value) && entry(value.taskId),
@@ -138,6 +139,8 @@ const validators = {
       || (value.action === "move" && entry(value.targetId) && value.targetId !== value.id
         && (value.position === "before" || value.position === "after"))),
   "chat:cancel": (value) => object(value) && selection(value),
+  "chat:compact": (value) => object(value) && selection(value)
+    && (value.instructions === undefined || string(value.instructions, 2000)),
   "chat:continue": (value) => object(value) && selection(value) && match(value.requestId, id)
     && (value.model === undefined && value.thinking === undefined || modelInput(value)),
   "chat:task-cancel": (value) => object(value) && selection(value) && entry(value.taskId),

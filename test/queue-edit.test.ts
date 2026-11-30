@@ -11,7 +11,7 @@ import { fauxRuntime, toolResponse, waitForView } from "./support/faux-runtime";
 
 const textIn = (view: ChatView, text: string) => view.messages.some(message => message.blocks.some(block => block.type === "text" && block.text === text));
 const image = { mimeType: "image/png" as const,
-  data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRckAAAAASUVORK5CYII=" };
+  data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==" };
 
 async function fixture() {
   const root = await mkdtemp(join(tmpdir(), "pideck-queue-edit-"));

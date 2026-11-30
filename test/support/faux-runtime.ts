@@ -1,10 +1,10 @@
 import { createModels } from "@earendil-works/pi-ai/models";
-import { fauxAssistantMessage, fauxProvider, fauxToolCall } from "@earendil-works/pi-ai/providers/faux";
+import { fauxAssistantMessage, fauxProvider, fauxToolCall, type FauxModelDefinition } from "@earendil-works/pi-ai/providers/faux";
 import type { ChatView, Selection, SendChat } from "../../src/shared/api.js";
 import { Runtime } from "../../src/host/runtime.js";
 
-export function fauxRuntime(dataDir: string) {
-  const faux = fauxProvider({ models: [{ id: "pideck-test-model", input: ["text", "image"] }] });
+export function fauxRuntime(dataDir: string, inputLimits?: FauxModelDefinition["inputLimits"]) {
+  const faux = fauxProvider({ models: [{ id: "pideck-test-model", input: ["text", "image"], inputLimits }] });
   const models = createModels();
   models.setProvider(faux.provider);
   const model = faux.getModel();

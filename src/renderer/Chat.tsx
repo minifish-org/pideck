@@ -1,11 +1,11 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
 import type { ChatBlock, ChatGap, ChatMessage, ChatView, Commands, ImageInput, ModelOption, Project, Selection, Session, SessionActivity, StartChat, Thinking } from '../shared/api';
 import { Icon } from './Icons';
 import { ImageBlock } from './ChatImage';
 import { Message, type ReviewSelection } from './ChatMessage';
 import { readableError, useConversation } from './conversation';
-import { ModelPicker, modelKey, providerLabel } from './ModelPicker';
+import { ModelPicker, modelKey } from './ModelPicker';
 import { QueuedMessages } from './QueuedMessages';
 import { RunClock } from './RunClock';
 import { useReadSessionActivity } from './session-activity';
@@ -117,7 +117,7 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
   readingPosition?: ReadingPosition;
   onReadingPosition: (position: ReadingPosition | undefined) => void;
   onModelChosen: (key: string) => void;
-  onSettings: (provider?: string) => void;
+  onSettings: (provider?: string, trigger?: HTMLButtonElement) => void;
   onRetryModels: () => void;
   onLoadSavedModels: () => Promise<ModelOption[]>;
   onReview: (selection: ReviewSelection) => void;
@@ -158,6 +158,7 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
   const thread = useRef<HTMLDivElement>(null);
   const runStateElement = useRef<HTMLDivElement>(null);
   const fileInput = useRef<HTMLInputElement>(null);
+  const modelPickerId = useId();
   const pinned = useRef(!readingPosition);
   const historyAnchor = useRef<HistoryAnchor | undefined>(undefined);
   const toolStates = useRef<Map<string, string> | undefined>(undefined);
@@ -175,8 +176,10 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
     : catalog.find((option) => option.configured);
   const model = resolveModel(models);
   const desiredProvider = model?.provider ?? desiredModel?.split('/')[0];
+  const providerName = model?.providerName ?? models.find(option => option.provider === desiredProvider)?.providerName ?? desiredProvider;
   const modelName = model?.name ?? (desiredModel ? desiredModel.slice(desiredModel.indexOf('/') + 1) : undefined);
-  const setupRequired = !busy && modelsReady && !savedConnectionsPending && !models.some((option) => option.configured);
+  const catalogReady = modelsReady && !modelsError && !savedConnectionsPending;
+  const setupRequired = !busy && catalogReady && !models.some((option) => option.configured);
   const awaitingSavedModel = savedConnectionsPending && !model?.configured;
   const canAttach = Boolean(model?.configured || awaitingSavedModel) && (model?.supportsImages ?? awaitingSavedModel);
   function resolveThinking(option: ModelOption | undefined): Thinking {
@@ -543,13 +546,19 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
   const runControlEnabled = showRunControl && connected && !stopping && !continuing && view?.status !== 'cancelling' && !draft.sending && !queueSaving;
   const showRunClock = view?.runStartedAt !== undefined && Number.isFinite(view.runStartedAt)
     && (view.runEndedAt === undefined || Number.isFinite(view.runEndedAt));
+  const showModelRecovery = !busy && !agentCompacting && !continuing && !queueEdit
+    && catalogReady && !setupRequired && Boolean(desiredModel) && !model?.configured;
   const composerStatus = draft.sending ? awaitingSavedModel ? 'Loading saved models…' : 'Sending…'
     : draft.reading ? 'Attaching images…'
     : attachments.length > 0 && model && !model.supportsImages ? 'Choose a model that accepts images.'
-    : !busy && modelsReady && !setupRequired && !savedConnectionsPending && modelName && !model?.configured
-      ? <><span>Selected model unavailable</span><button className="inline-action" type="button"
-        onClick={() => onSettings(desiredProvider)}>Connect {desiredProvider ? providerLabel(desiredProvider) : 'provider'}</button></>
-      : undefined;
+    : showModelRecovery ? <>
+      <span>Selected model unavailable</span>
+      {!model || models.some(option => option.provider === desiredProvider && option.configured)
+        ? <button className="inline-action" type="button" popoverTarget={modelPickerId} popoverTargetAction="show">Choose another model</button>
+        : <button className="inline-action" type="button" onClick={(event) => onSettings(desiredProvider, event.currentTarget)}>
+            Connect {providerName ?? 'provider'}
+          </button>}
+    </> : undefined;
   const queueing = (busy || Boolean(view?.queued?.some(item => item.editing))) && !agentCompacting;
   const submitLabel = queueing ? 'Queue next' : 'Send';
   const thinkingOptions = model?.configured && model.thinking.length > 1 ? { level: thinking, labels: thinkingLabels } : undefined;
@@ -561,7 +570,7 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
     {thinkingLabel && <span className="model-summary-thinking">{thinkingLabel}</span>}
   </span>;
   const modelDescription = modelName
-    ? [desiredProvider && providerLabel(desiredProvider), modelName, thinkingLabel && `Thinking ${thinkingLabel.toLowerCase()}`]
+    ? [providerName, modelName, thinkingLabel && `Thinking ${thinkingLabel.toLowerCase()}`]
       .filter(Boolean).join(' · ')
     : 'Choose a model';
 
@@ -728,10 +737,10 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
                   onClick={() => fileInput.current?.click()}><Icon name="image" /></button>
               </>}
               {busy || agentCompacting || continuing ? modelName && <span className="composer-current-model" title={modelDescription}>{modelLabel}</span> : setupRequired
-                ? <button className="button provider-setup-trigger" type="button" onClick={() => onSettings(desiredProvider)}>
+                ? <button className="button provider-setup-trigger" type="button" onClick={(event) => onSettings(desiredProvider, event.currentTarget)}>
                     <Icon name="key" width={14} height={14} /> Connect a provider
                   </button>
-                : models.length > 0 || savedConnectionsPending ? <ModelPicker models={models} selected={model} label={modelLabel}
+                : models.length > 0 || savedConnectionsPending ? <ModelPicker id={modelPickerId} models={models} selected={model} label={modelLabel}
                     description={modelDescription} thinking={thinkingOptions} onLoadSavedModels={savedConnectionsPending ? onLoadSavedModels : undefined}
                     onThinkingChange={(level) => {
                       saveProjectThinking(project.id, level);

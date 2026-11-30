@@ -6,6 +6,7 @@ import { readableError } from './conversation';
 import { Icon } from './Icons';
 import { SessionName } from './SessionName';
 import { SessionSearch } from './SessionSearch';
+import { SessionDetails } from './SessionDetails';
 import { NavigationMenu } from './NavigationMenu';
 import type { NavigationMenuTarget } from './NavigationMenu';
 import { sessionTree } from './session-tree';
@@ -89,9 +90,10 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
   const workspace = useRef<HTMLElement>(null);
   const navigationPanel = useRef<HTMLElement>(null);
   const reviewOpener = useRef<HTMLElement | null>(null);
-  const [settings, setSettings] = useState<{ provider?: string }>();
+  const [settings, setSettings] = useState<{ provider?: string; trigger?: HTMLButtonElement }>();
   const [searching, setSearching] = useState(false);
   const [navigationMenu, setNavigationMenu] = useState<NavigationMenuTarget>();
+  const [sessionDetails, setSessionDetails] = useState<{ selection: Selection; name: string; trigger: HTMLButtonElement }>();
   const closeNavigationMenu = useCallback(() => setNavigationMenu(undefined), []);
   const [error, setError] = useState<string>();
   const [workspaceEpoch, refreshWorkspace] = useState(0);
@@ -469,6 +471,7 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
       setRenaming(undefined);
       setRemovalBlock(undefined);
       setSettings(undefined);
+      setSessionDetails(undefined);
       setReview(undefined);
       setTerminals(current => current[project.id] ? { ...current, [project.id]: false } : current);
       setFocusWorkspace(project.id);
@@ -791,6 +794,12 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
     setNavigationMenu({ selection: target, name, trigger, x: position?.x ?? bounds.left + 20, y: position?.y ?? bounds.bottom });
   }
 
+  function showSessionDetails({ selection: { projectId, sessionId }, name, trigger }: NavigationMenuTarget) {
+    if (!sessionId) return;
+    setNavigationMenu(undefined);
+    setSessionDetails({ selection: { projectId, sessionId }, name, trigger });
+  }
+
   function navigationContext(event: ReactMouseEvent<HTMLButtonElement>, target: Removal, name: string) {
     event.preventDefault();
     showNavigationMenu(target, name, event.currentTarget, { x: event.clientX, y: event.clientY });
@@ -1041,7 +1050,8 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
                 type="button" onClick={() => refreshWorkspace((current) => current + 1)}>Retry</button></p>}
             </nav>
             {showProviders && <div className="nav-footer">
-              <button className="nav-row" type="button" title={`Model providers (${modifier},)`} onClick={() => setSettings({})}>
+              <button className="nav-row" type="button" title={`Model providers (${modifier},)`}
+                onClick={event => setSettings({ trigger: event.currentTarget })}>
                 <Icon name="settings" /><span>Model providers</span>
               </button>
             </div>}
@@ -1102,7 +1112,7 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
                       readingPosition={session ? preferences.reading[project.id]?.[session.id] : undefined} onReadingPosition={rememberReadingPosition}
                       onModelChosen={(model) => setPreferences((current) => ({ ...current, model }))}
                       onRetryModels={() => refreshModels((current) => current + 1)}
-                      onSettings={(provider) => setSettings({ provider })}
+                      onSettings={(provider, trigger) => setSettings({ provider, trigger })}
                       onReview={openReview} onWorkspaceChange={refreshReview}
                       onSent={() => refreshSessions((current) => current + 1)} onStarted={attachStartedSession} onFork={forkSession} />
                   : sessionsIssue
@@ -1132,13 +1142,16 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
           <WorkspaceDivider workspace={workspace} sizingTarget={app} visible={toolsDocked} />
         </section>
       </div>
-      {navigationMenu && <NavigationMenu target={navigationMenu} onClose={closeNavigationMenu} onRemove={() => {
-        setNavigationMenu(undefined);
-        void remove(navigationMenu.selection, navigationMenu.trigger);
-      }} />}
+      {navigationMenu && <NavigationMenu target={navigationMenu} onClose={closeNavigationMenu}
+        onDetails={navigationMenu.selection.sessionId ? () => showSessionDetails(navigationMenu) : undefined}
+        onRemove={() => {
+          setNavigationMenu(undefined);
+          void remove(navigationMenu.selection, navigationMenu.trigger);
+        }} />}
+      {sessionDetails && <SessionDetails {...sessionDetails} onClose={() => setSessionDetails(undefined)} />}
       {searching && projects && <SessionSearch projects={projects} sessions={sessionLists} errors={sessionErrors}
         onSelect={openSearchResult} onRetry={() => refreshSessions(current => current + 1)} onClose={() => setSearching(false)} />}
-      {settings && <SettingsDialog initialProvider={settings.provider} onClose={() => setSettings(undefined)}
+      {settings && <SettingsDialog initialProvider={settings.provider} trigger={settings.trigger} onClose={() => setSettings(undefined)}
         onModelsChanged={() => refreshModels((current) => current + 1)} />}
     </div>
   );

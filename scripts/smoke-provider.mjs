@@ -6,6 +6,7 @@ import { randomUUID } from "node:crypto";
 // application code, IPC, Durable tasks, or model adapter is replaced in the test.
 export async function openSmokeProvider() {
   const requests = [];
+  const userAgents = [];
   const failures = [];
   const gates = new Map();
   function gate(name) {
@@ -28,6 +29,7 @@ export async function openSmokeProvider() {
         throw new Error("The Azure provider did not send an authenticated streaming Responses request.");
       }
       requests.push(payload);
+      userAgents.push(request.headers["user-agent"]);
       if (JSON.stringify(payload.input.findLast(item => item.role === "user")?.content).includes("Native quota diagnostic")) {
         response.writeHead(429, { "Content-Type": "application/json" });
         response.end(JSON.stringify({ error: { code: "insufficient_quota", message: "Quota exhausted for this project. api_key=sk-pideck-smoke-secret" } }));
@@ -102,6 +104,7 @@ export async function openSmokeProvider() {
   return {
     endpoint: `http://127.0.0.1:${server.address().port}/openai/v1`,
     requests,
+    userAgents,
     failures,
     waitForGate(name, attempts = 1) {
       const held = gate(name);

@@ -382,7 +382,7 @@ async function initialize() {
   const targetOS = process.platform === "darwin" ? "mac" : process.platform === "win32" ? "win" : process.platform;
   const automationDirectory = app.isPackaged ? join(process.resourcesPath, "automation")
     : fileURLToPath(new URL(`../../release/automation-assets/${targetOS}-${process.arch}/`, import.meta.url));
-  const client = new HostClient(dataDir, vault, (target, event) => {
+  const client = new HostClient(dataDir, app.getVersion(), vault, (target, event) => {
     if (target === owner && mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(eventChannel, event);
   }, () => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(eventChannel, { type: "host:restart" });

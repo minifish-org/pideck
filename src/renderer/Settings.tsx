@@ -14,8 +14,9 @@ function methodLabel(provider: ModelProvider, name: string) {
   return label.startsWith('(') && label.endsWith(')') ? label.slice(1, -1) : label;
 }
 
-export function SettingsDialog({ initialProvider, onClose, onModelsChanged }: {
+export function SettingsDialog({ initialProvider, trigger, onClose, onModelsChanged }: {
   initialProvider?: string;
+  trigger?: HTMLButtonElement;
   onClose: () => void;
   onModelsChanged: () => void;
 }) {
@@ -241,7 +242,8 @@ export function SettingsDialog({ initialProvider, onClose, onModelsChanged }: {
 
   function close() {
     dialog.current?.close();
-    if (!opener.current?.isConnected) document.getElementById('prompt')?.focus();
+    if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+    else if (!(trigger ?? opener.current)?.isConnected) document.getElementById('prompt')?.focus();
     onClose();
   }
 

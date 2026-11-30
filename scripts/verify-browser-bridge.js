@@ -14,9 +14,9 @@ async page => {
     const project = { id: "74de4c42-3a46-4430-873c-9bcb42fdb287", name: "Sample project", directory: "/workspace/sample", createdAt: 1 };
     const secondProject = { id: "5746b747-730d-45df-94c5-717355475784", name: "Other project", directory: "/workspace/other", createdAt: 2 };
     const secondSession = { id: "0c1bd9dc-58bd-4918-92ee-bc30609f0dbd", projectId: secondProject.id, title: "Other task", createdAt: 2, updatedAt: 2 };
-    const model = { provider: "openai", id: "fixture", name: "Fixture model", configured: false, thinking: ["off", "low", "high"], supportsImages: true, contextWindow: 128000 };
+    const model = { provider: "openai", providerName: "OpenAI", id: "fixture", name: "Fixture model", configured: false, thinking: ["off", "low", "high"], supportsImages: true, contextWindow: 128000 };
     const fixedModel = { ...model, id: "fixture-fixed", name: "Fixture fixed model with a long display name to exercise truncation", thinking: ["off"] };
-    const unavailableModel = { ...model, provider: "anthropic", id: "unavailable-fixture", name: "Unconnected fixture model" };
+    const unavailableModel = { ...model, provider: "anthropic", providerName: "Anthropic", id: "unavailable-fixture", name: "Unconnected fixture model" };
     const patch = "diff --git a/example.ts b/example.ts\n--- a/example.ts\n+++ b/example.ts\n@@ -1 +1 @@\n-export const status = 'old';\n+export const status = 'verified';\n";
     const wrappedGuide = [
       "# Pideck Final Review", "",
@@ -358,7 +358,7 @@ async page => {
             }
             document.body.dataset.savedModelCatalog = savedConnectionsPending ? "pending" : "available";
             const configured = state.configured && !savedConnectionsPending;
-            return { models: [{ ...model, configured }, { ...fixedModel, configured }, unavailableModel], savedConnectionsPending };
+            return { models: state.modelCatalog ?? [{ ...model, configured }, { ...fixedModel, configured }, unavailableModel], savedConnectionsPending };
           }
           case "model:providers": return [{
             id: model.provider, name: "Fixture provider", configured: state.configured,

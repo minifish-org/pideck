@@ -12,6 +12,7 @@ import { validPayload } from '../src/main/validation';
 // Exercise the production client without loading Electron in Node. Only the
 // utility-process boundary is replaced; lifecycle/retry code remains intact.
 const source = new URL('../src/main/host-client.ts', import.meta.url);
+const appVersion = '1.2.3';
 const compiled = build({ entryPoints: [fileURLToPath(source)], bundle: true,
   platform: 'node', format: 'cjs', write: false, external: ['electron'],
   define: { 'import.meta.url': JSON.stringify(source.href) } });
@@ -41,7 +42,7 @@ async function fixture() {
     (name: string) => name === 'electron' ? electron : nativeRequire(name), module, module.exports);
   let restarts = 0;
   const vault = { hasSavedCredentials: async () => false } as CredentialVault;
-  const client = new module.exports.HostClient('/unused-profile', vault, () => {}, () => { restarts++; }, () => {});
+  const client = new module.exports.HostClient('/unused-profile', appVersion, vault, () => {}, () => { restarts++; }, () => {});
   return { client, processes, restarts: () => restarts };
 }
 
@@ -64,6 +65,7 @@ test('recovery waits for startup and leaves a healthy host and its input untouch
   await Promise.all([first, second]);
   await settle();
   const messages = processes[0]!.messages.length;
+  assert.equal(processes[0]!.messages.find(message => message.type === 'start')?.appVersion, appVersion);
   await client.recover();
   assert.equal(processes.length, 1);
   assert.equal(processes[0]!.messages.length, messages);
@@ -84,6 +86,7 @@ test('manual recovery restarts a fatal host once and broadcasts reattachment wit
   await settle();
   assert.equal(restarts(), 1);
   assert.deepEqual(processes[1]!.messages.map(message => message.type), ['start']);
+  assert.equal(processes[1]!.messages.find(message => message.type === 'start')?.appVersion, appVersion);
   assert.deepEqual(await client.request(2, 'project:list', undefined), []);
 });
 

@@ -1041,7 +1041,7 @@ test("queued inputs can be steered, removed, edited with attachments, and reorde
   const started = Promise.withResolvers<void>();
   const image = {
     mimeType: "image/png" as const,
-    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRckAAAAASUVORK5CYII=",
+    data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
   };
   try {
     const otherSession = await runtime.createSession(project.id);

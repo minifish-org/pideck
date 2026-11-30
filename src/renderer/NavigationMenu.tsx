@@ -10,8 +10,9 @@ export type NavigationMenuTarget = {
   y: number;
 };
 
-export function NavigationMenu({ target, onRemove, onClose }: {
+export function NavigationMenu({ target, onDetails, onRemove, onClose }: {
   target: NavigationMenuTarget;
+  onDetails?: () => void;
   onRemove: () => void;
   onClose: () => void;
 }) {
@@ -46,8 +47,15 @@ export function NavigationMenu({ target, onRemove, onClose }: {
         if (event.key === 'Escape') event.preventDefault();
         event.stopPropagation();
         onClose();
-      } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) event.preventDefault();
+      } else if (['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+        event.preventDefault();
+        const items = [...event.currentTarget.querySelectorAll<HTMLButtonElement>('button')];
+        const index = items.indexOf(document.activeElement as HTMLButtonElement);
+        const positions: Record<string, number> = { ArrowDown: index + 1, ArrowUp: index - 1, Home: 0, End: items.length - 1 };
+        items[(positions[event.key] + items.length) % items.length]?.focus();
+      }
     }}>
-    <button type="button" role="menuitem" onClick={onRemove}><Icon name="trash" width={14} height={14} />Remove {kind}…</button>
+    {onDetails && <button type="button" role="menuitem" onClick={onDetails}><Icon name="file" width={14} height={14} />Session details…</button>}
+    <button type="button" role="menuitem" className="navigation-remove" onClick={onRemove}><Icon name="trash" width={14} height={14} />Remove {kind}…</button>
   </div>;
 }

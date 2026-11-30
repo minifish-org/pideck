@@ -652,6 +652,15 @@ try {
   const sessions = await command("session:list", { projectId });
   assert.equal(sessions.length, 1);
   const [conversation] = sessions;
+  const sessionSelection = { projectId, sessionId: conversation.id };
+  const usage = await command("session:usage", sessionSelection);
+  const azureUsage = usage.find(row => row.kind === "model" && row.name === "azure/gpt-4.1");
+  assert.ok(azureUsage?.tokens > 0 && azureUsage.estimatedUsd > 0, "The packaged chat did not record provider usage.");
+  await assert.rejects(command("session:usage", { ...sessionSelection, projectId: randomUUID() }), /Session not found/);
+  assert.equal(await command("chat:compact", { ...sessionSelection, instructions: "Keep the verification result." }), "nothing");
+  const applicationVersion = await app.evaluate(({ app: electron }) => electron.getVersion());
+  assert.ok(modelServer.userAgents.length > 0 && modelServer.userAgents.every(agent => agent?.includes(`Pideck/${applicationVersion}`)),
+    "Provider requests did not use the version of the packaged application.");
   await page.getByRole("button", { name: "Rename session Edit example.ts and verify it.", exact: true }).waitFor();
   await projectSessions.getByRole("button", { name: "Edit example.ts and verify it.", exact: true }).press("F2");
   const sessionName = page.getByRole("textbox", { name: "Session name", exact: true });

@@ -2,18 +2,19 @@ import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT, withCancel, type Context } from "@earendil-works/chord/context";
-import { InMemoryCredentialStore, type CredentialStore } from "@earendil-works/pi-ai";
+import { InMemoryCredentialStore, type Api, type CredentialStore, type ImageContent, type Model } from "@earendil-works/pi-ai";
 import { getSupportedThinkingLevels, type Models } from "@earendil-works/pi-ai/models";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import {
-  AgentDoc, configure, createRegistry, defineExtension, Harness, InboxDoc, LiveDoc, section, ToolTask,
+  AgentDoc, configure, createRegistry, defineExtension, Harness, InboxDoc, LiveDoc, section, ToolTask, UsageDoc,
   type Conversation, type ConversationId, type EntryId, type InputSubmissionDraft, type TaskId,
 } from "@earendil-works/pi-durable";
 import { err, ExecutionError, FileError, ok, type ShellExecOptions } from "@earendil-works/pi-durable/env";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
+import { fitImages } from "@earendil-works/pi-durable/images/fit";
 import { createNodePhotonImages } from "@earendil-works/pi-durable/images/node";
 import { openNodeSqliteStorage } from "@earendil-works/pi-durable/storage/sqlite/node";
-import { createCodingTools } from "@earendil-works/pi-durable/tools";
+import { createCodingTools, imageLimits, type ImageProcessor } from "@earendil-works/pi-durable/tools";
 import type {
   ChatView, ModelCatalog, ModelOption, QueuedInputRef, QueueEditRef, QueueUpdate, RemovalResult, SendChat, Selection, Session, SessionActivity,
   StartChat, Commands,
@@ -94,8 +95,19 @@ class ToolEnvironment extends NodeExecutionEnv {
 
 type RemovalPlan = RemovalPreview & RemovalResult & { roots: ConversationId[]; conversations: ConversationId[] };
 
-function chatSubmission(input: StartChat | SendChat): InputSubmissionDraft {
-  const images = input.images ?? [];
+async function chatSubmission(input: StartChat | SendChat, model: Model<Api>, processor: ImageProcessor): Promise<InputSubmissionDraft> {
+  let content: InputSubmissionDraft["content"] = input.text;
+  if (input.images?.length) {
+    const images: ImageContent[] = input.images.map(image => ({ type: "image", data: image.data, mimeType: image.mimeType }));
+    const fitted = await fitImages(images, imageLimits(model), processor);
+    if (fitted.kind === "fitted" && fitted.content.length !== images.length) {
+      throw new Error("An attachment could not be prepared for the selected model. Replace the image and try again.");
+    }
+    content = [
+      ...(input.text ? [{ type: "text" as const, text: input.text }] : []),
+      ...(fitted.kind === "fitted" ? fitted.content : images),
+    ];
+  }
   const delivery = ("delivery" in input && input.delivery) || "send";
   const { requestId } = input;
   return {
@@ -103,10 +115,7 @@ function chatSubmission(input: StartChat | SendChat): InputSubmissionDraft {
     whenBusy: delivery === "send" ? "reject" : delivery === "steer" ? "steer" : "followUp",
     ...(delivery === "steer" ? { whenIdle: "reject" } : {}),
     ...(requestId ? { requestId, entry: { kind: inputEntryKind, data: { requestId } } } : {}),
-    content: images.length ? [
-      ...(input.text ? [{ type: "text" as const, text: input.text }] : []),
-      ...images.map(image => ({ type: "image" as const, data: image.data, mimeType: image.mimeType })),
-    ] : input.text,
+    content,
   };
 }
 
@@ -124,6 +133,7 @@ export class Runtime {
   private readonly closedEditOwners = new Set<number>();
   private readonly cancellations = new Map<string, Promise<void>>();
   private readonly cancelledAdmissions = new Map<string, symbol>();
+  private readonly manualCompactions = new Set<ConversationId>();
   private editsClosing = false;
 
   private constructor(
@@ -133,6 +143,7 @@ export class Runtime {
     private readonly durablePath: string,
     private readonly outputRoot: string,
     private readonly openHarness: () => Promise<Harness>,
+    private readonly imageProcessor: ImageProcessor,
     private readonly savedCredentials?: PersistentCredentials,
     private readonly onStorageFailure?: () => void,
     private readonly lifetimeId: string = processLifetime,
@@ -148,6 +159,7 @@ export class Runtime {
     lifetimeId: string = processLifetime,
     closedWindows: readonly number[] = [],
     automationOptions?: { resourcesDirectory: string; stateDirectory: string; launcherPath?: string },
+    appVersion?: string,
   ): Promise<Runtime> {
     await mkdir(dataDir, { recursive: true, mode: 0o700 });
     const metadata = new Metadata(join(dataDir, "workspace.sqlite"));
@@ -159,7 +171,7 @@ export class Runtime {
       const models = suppliedModels ?? builtinModels({
         credentials,
         modelsStore: metadata.modelsStore,
-        identity: { userAgent: { custom: "Pideck/0.1.2" } },
+        identity: { userAgent: { custom: appVersion ? `Pideck/${appVersion}` : "Pideck" } },
       });
       const savedCredentials = credentials instanceof PersistentCredentials ? credentials : undefined;
       const restoreCatalogs = () => models.refresh({ allowNetwork: false });
@@ -176,7 +188,8 @@ export class Runtime {
 
       const registry = createRegistry();
       const automation = automationOptions ? await Automation.open(automationOptions) : undefined;
-      registry.install(createCodingTools({ images: await createNodePhotonImages() }));
+      const imageProcessor = await createNodePhotonImages();
+      registry.install(createCodingTools({ images: imageProcessor }));
       registry.install(defineExtension({
         name: "pideck",
         wraps: [reviewWrites],
@@ -206,7 +219,8 @@ export class Runtime {
         return harness;
       }
       const harness = await openHarness();
-      const runtime = new Runtime(metadata, harness, models, durablePath, outputRoot, openHarness, savedCredentials, onStorageFailure, lifetimeId, automation);
+      const runtime = new Runtime(metadata, harness, models, durablePath, outputRoot, openHarness, imageProcessor,
+        savedCredentials, onStorageFailure, lifetimeId, automation);
       for (const windowId of closedWindows) runtime.closedEditOwners.add(windowId);
       try {
         if (await runtime.recoverSessionStarts()) {
@@ -249,6 +263,23 @@ export class Runtime {
       return parentSessionId ? { ...session, parentSessionId, forkEntryId: record!.parent!.at } : session;
     })), context);
   }
+
+  sessionUsage(selection: Selection): Promise<Commands["session:usage"][1]> {
+    return this.admit(async () => {
+      const { conversationId } = this.metadata.session(selection.projectId, selection.sessionId);
+      const usage = await this.harness.snapshot(UsageDoc, conversationId, context).catch(() => {
+        throw new Error("Session usage could not be read.");
+      });
+      return [
+        ...Object.entries(usage?.models ?? {}).map(([name, value]) => ({
+          kind: "model" as const, name, tokens: value.totalTokens, estimatedUsd: value.cost.total,
+        })),
+        ...Object.entries(usage?.tools ?? {}).map(([name, value]) => ({
+          kind: "tool" as const, name, tokens: value.totalTokens, estimatedUsd: value.cost.total,
+        })),
+      ];
+    });
+  }
   readDraftImages(input: Commands['draft:images-read'][0]) { return this.metadata.readDraftImages(input); }
   writeDraftImages(input: Commands['draft:images-write'][0]) {
     this.assertWritable();
@@ -283,7 +314,9 @@ export class Runtime {
       return notice;
     }));
   }
-  hasActiveWork() { return this.activeAdmissions > 0 || this.activities.hasActiveWork(); }
+  hasActiveWork() {
+    return this.activeAdmissions > 0 || this.manualCompactions.size > 0 || this.activities.hasActiveWork();
+  }
 
   readSessionActivity(selection: Selection, taskId: number) {
     const session = this.metadata.session(selection.projectId, selection.sessionId);
@@ -371,6 +404,7 @@ export class Runtime {
       return this.models.getModels(provider.id).map(model => ({
         id: model.id,
         provider: model.provider,
+        providerName: provider.name,
         name: model.name,
         configured: configured.has(model.id),
         thinking: getSupportedThinkingLevels(model),
@@ -422,6 +456,7 @@ export class Runtime {
       this.metadata.discardSessionStart(requestId);
     }
     const model = await this.validateChatModel(input);
+    const submission = await chatSubmission(input, model, this.imageProcessor);
     const conversation = await this.harness.createConversation({
       ownership: { kind: "ownerless" },
       agent: { cwd: directory, model: { provider: model.provider, modelId: model.id }, thinkingLevel: input.thinking },
@@ -429,7 +464,7 @@ export class Runtime {
     // The mapping must exist before the admitted run can resolve its tool
     // environment. Keep it hidden until Durable confirms the admission.
     await conversation.commit(async tx => {
-      await conversation.admit(tx, chatSubmission(input));
+      await conversation.admit(tx, submission);
       this.requireProject(projectId);
       this.metadata.createSession(projectId, conversation.id, firstSessionTitle(input.text), { startId: requestId });
     }, context);
@@ -551,6 +586,7 @@ export class Runtime {
       }
     }
     const model = await this.validateChatModel(input);
+    const submission = await chatSubmission(input, model, this.imageProcessor);
     const delivery = input.delivery ?? "send";
 
     const submitted = await conversation.commit(async tx => {
@@ -569,7 +605,7 @@ export class Runtime {
           throw new Error("Queued input uses the model and thinking level of the active run.");
         }
       }
-      await submitQueuedInput(tx, conversation, chatSubmission(input));
+      await submitQueuedInput(tx, conversation, submission);
       return true;
     }, context);
     if (submitted) this.metadata.touchSession(input.sessionId);
@@ -659,6 +695,70 @@ export class Runtime {
       }, context);
       this.metadata.touchSession(input.sessionId);
     }, true);
+  }
+
+  async compact(input: Commands["chat:compact"][0]): Promise<Commands["chat:compact"][1]> {
+    this.assertWritable();
+    this.requireProject(input.projectId);
+    const { conversationId } = this.metadata.session(input.projectId, input.sessionId);
+    const alreadyCompacting = () => new Error("This conversation is already compacting.");
+    if (this.manualCompactions.has(conversationId)) throw alreadyCompacting();
+    this.manualCompactions.add(conversationId);
+    const harness = this.harness;
+    const generation = this.cancelledAdmissions.get(input.sessionId);
+    const stopping = () => Boolean(this.closing || this.removing || harness !== this.harness);
+    const interrupted = () => stopping() || this.cancellations.has(input.sessionId)
+      || this.cancelledAdmissions.get(input.sessionId) !== generation;
+    const failed = () => new Error("The model could not compact the conversation.");
+    try {
+      if (interrupted()) return "cancelled";
+      const conversation = await this.admit(async () => {
+        const selected = await this.conversation(input);
+        const tail = await selected.commit(tx => tx.latestEntryId(conversationId), context);
+        return tail === undefined ? undefined : selected;
+      }).catch(() => {
+        throw failed();
+      });
+      if (interrupted()) return "cancelled";
+      if (!conversation) return "nothing";
+      await this.savedCredentials?.unlock().catch(() => {
+        throw new Error("Saved provider connections could not be opened.");
+      });
+      if (interrupted()) return "cancelled";
+
+      const taskId = await this.admit(async () => {
+        const live = await harness.snapshot(LiveDoc, conversationId, context);
+        if (interrupted()) return undefined;
+        if (live?.compactions?.length) throw alreadyCompacting();
+        return conversation.compact(input.instructions?.trim() || undefined, context).catch(() => {
+          throw failed();
+        });
+      }, true);
+      if (taskId === undefined) return "cancelled";
+
+      // The task can finish before its summary is placed at the next boundary.
+      // Quit and removal may close the Harness without waiting for that boundary.
+      try {
+        const { state: { outcome } } = await harness.waitForTask(taskId, context);
+        if (outcome.status === "aborted") return "cancelled";
+        if (outcome.status !== "completed") throw failed();
+        const { submissionId, entryId } = outcome.result;
+        if (entryId !== undefined) return "compacted";
+        if (submissionId === undefined) return "nothing";
+        const submission = await harness.submission(submissionId, context);
+        if (!submission) throw failed();
+        const placed = await submission.wait(context);
+        if (placed.status === "done") return "compacted";
+        if (placed.reason === "stale") return "stale";
+        if (placed.reason === "aborted") return "cancelled";
+        throw failed();
+      } catch {
+        if (stopping()) return "cancelled";
+        throw failed();
+      }
+    } finally {
+      this.manualCompactions.delete(conversationId);
+    }
   }
 
   cancelTask(input: Commands["chat:task-cancel"][0]): Promise<void> {

@@ -14,9 +14,10 @@ async page => {
   const rootId = '2dd96030-16c4-4319-9a8b-6a10258dbf82';
   const childId = '3dd96030-16c4-4319-9a8b-6a10258dbf82';
   const leafId = '4dd96030-16c4-4319-9a8b-6a10258dbf82';
-  await page.addInitScript(({ otherId }) => {
+  await page.addInitScript(({ otherId, leafId }) => {
     if (!window.pideck) return;
     const original = window.pideck.invoke;
+    let tokens = 250;
     window.navigationVerification = { calls: [] };
     window.pideck.invoke = async (command, payload) => {
       window.navigationVerification.calls.push({ command, payload });
@@ -24,9 +25,18 @@ async page => {
         if (sessionStorage.getItem('navigation-fail-other')) throw new Error('Fixture session list unavailable.');
         if (sessionStorage.getItem('navigation-hold-other')) await new Promise(resolve => { window.navigationVerification.release = resolve; });
       }
+      if (command === 'session:usage' && payload.sessionId === leafId) {
+        return [{ kind: 'model', name: 'openai/fixture', tokens, estimatedUsd: 0.125 }];
+      }
+      if (command === 'chat:compact' && payload.sessionId === leafId) {
+        if (payload.instructions !== 'Keep the failing test names.') throw new Error('Summary focus did not reach the host.');
+        await new Promise(resolve => { window.navigationVerification.releaseCompaction = resolve; });
+        tokens = 350;
+        return 'compacted';
+      }
       return original(command, payload);
     };
-  }, { otherId });
+  }, { otherId, leafId });
   await page.evaluate(({ projectId, rootId, childId, leafId }) => {
     localStorage.clear(); sessionStorage.clear();
     sessionStorage.setItem('navigation-hold-other', '1');
@@ -107,9 +117,40 @@ async page => {
   await menu.getByRole('menuitem', { name: 'Remove project…', exact: true }).waitFor();
   await prompt.click();
   await menu.waitFor({ state: 'detached' });
+  await prompt.fill('Keep this draft while inspecting another session.');
+  const activeSession = await page.locator('.nav-session-row[aria-current="true"]').getAttribute('id');
   await leaf.click({ button: 'right' });
-  await menu.getByRole('menuitem', { name: 'Remove session…', exact: true }).waitFor();
+  const removeSession = menu.getByRole('menuitem', { name: 'Remove session…', exact: true });
+  await removeSession.waitFor();
   await captureThemes('session-menu');
+  const detailsAction = menu.getByRole('menuitem', { name: 'Session details…', exact: true });
+  await page.keyboard.press('End');
+  if (!await removeSession.evaluate(button => button === document.activeElement)) throw new Error('End did not focus the last session action.');
+  await page.keyboard.press('Home');
+  if (!await detailsAction.evaluate(button => button === document.activeElement)) throw new Error('Home did not focus session details.');
+  await page.keyboard.press('Enter');
+  const details = page.getByRole('dialog', { name: 'Session details', exact: true });
+  await details.getByRole('row', { name: /openai\/fixture 250/ }).waitFor();
+  await details.getByRole('textbox', { name: 'Summary focus (optional)', exact: true }).fill('  Keep the failing test names.  ');
+  await details.getByRole('button', { name: 'Compact context', exact: true }).click();
+  const pendingCompact = details.getByRole('button', { name: 'Compacting…', exact: true });
+  await pendingCompact.waitFor();
+  if (!await pendingCompact.isDisabled()) throw new Error('Pending compaction can be submitted again.');
+  await page.waitForFunction(() => typeof window.navigationVerification.releaseCompaction === 'function');
+  await page.evaluate(() => window.navigationVerification.releaseCompaction());
+  await details.getByRole('status').getByText('Context compacted.', { exact: true }).waitFor();
+  await details.getByRole('row', { name: /openai\/fixture 350/ }).waitFor();
+  await captureThemes('session-details');
+  await page.keyboard.press('Escape');
+  await details.waitFor({ state: 'detached' });
+  if (await selected() !== previous || !await leaf.evaluate(button => button === document.activeElement)) {
+    throw new Error('Session details changed the active project or lost row focus.');
+  }
+  if (await page.locator('.nav-session-row[aria-current="true"]').getAttribute('id') !== activeSession
+    || await prompt.inputValue() !== 'Keep this draft while inspecting another session.') {
+    throw new Error('Session details changed the active session or draft.');
+  }
+  await leaf.press('Shift+F10');
   await menu.getByRole('menuitem', { name: 'Remove session…', exact: true }).click();
   await menu.waitFor({ state: 'detached' });
   await page.waitForFunction(() => document.body.dataset.staleSessionList === 'started');

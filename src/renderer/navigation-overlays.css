@@ -7,9 +7,31 @@
 }
 .navigation-menu button {
   display: flex; align-items: center; gap: 8px; width: 100%; min-height: 32px; padding: 6px 9px;
-  border: 0; border-radius: 5px; background: transparent; color: var(--fgColor-danger); font-size: 13px; text-align: left;
+  border: 0; border-radius: 5px; background: transparent; color: var(--fgColor-default); font-size: 13px; text-align: left;
 }
-.navigation-menu button:is(:hover, :focus-visible) { background: var(--control-danger-bgColor-hover); }
+.navigation-menu button:is(:hover, :focus-visible) { background: var(--control-transparent-bgColor-selected); }
+.navigation-menu .navigation-remove { color: var(--fgColor-danger); }
+.navigation-menu .navigation-remove:is(:hover, :focus-visible) { background: var(--control-danger-bgColor-hover); }
+
+.session-details-dialog { width: min(500px, calc(100% - 32px)); max-height: calc(100dvh - 32px); overflow: auto; }
+.session-details-name { margin: 2px 0 14px; color: var(--fgColor-muted); font-size: 13px; overflow-wrap: anywhere; }
+.session-details-section { padding-top: 12px; border-top: 1px solid var(--borderColor-muted); }
+.session-details-section + .session-details-section { margin-top: 14px; }
+.session-details-section h3 { margin: 0; font-size: 14px; }
+.session-details-section p { margin: 0; color: var(--fgColor-muted); font-size: 12px; }
+.session-details-section > h3 + p { margin-top: 6px; }
+.session-details-section .dialog-error { color: var(--fgColor-danger); }
+.session-usage-table { max-height: 36dvh; overflow: auto; margin-top: 4px; }
+.session-usage-table table { width: 100%; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+.session-usage-table :is(th, td) { padding: 5px 4px; border-bottom: 1px solid var(--borderColor-muted); text-align: right; white-space: nowrap; }
+.session-usage-table th:first-child { text-align: left; white-space: normal; overflow-wrap: anywhere; }
+.session-usage-table thead { color: var(--fgColor-muted); }
+.session-usage-table tbody th { font-weight: 400; }
+.session-usage-table th small { display: block; color: var(--fgColor-muted); }
+.session-usage-table tfoot :is(th, td) { border-bottom: 0; font-weight: 600; }
+.session-details-section textarea { width: 100%; min-width: 0; resize: vertical; padding: 7px 9px; border-radius: 7px;
+  border: 1px solid var(--control-borderColor-rest); background: var(--bgColor-default); color: var(--fgColor-default); }
+.session-compaction-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 
 .session-search {
   width: min(520px, calc(100vw - 32px)); max-height: calc(100dvh - 64px); margin: min(12dvh, 96px) auto auto; padding: 0;

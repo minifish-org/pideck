@@ -1,4 +1,4 @@
-import { useDeferredValue, useId, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useDeferredValue, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import type { ModelOption, ModelRef, Thinking } from '../shared/api';
 import { Icon } from './Icons';
 import { readableError } from './conversation';
@@ -7,18 +7,13 @@ export function modelKey(model: ModelRef) {
   return `${model.provider}/${model.id}`;
 }
 
-export function providerLabel(provider: string) {
-  return ({ openai: 'OpenAI', anthropic: 'Anthropic', google: 'Google', openrouter: 'OpenRouter',
-    github: 'GitHub', xai: 'xAI', deepseek: 'DeepSeek', mistral: 'Mistral' } as Record<string, string>)[provider]
-    ?? provider.split('-').map((word) => word[0]?.toUpperCase() + word.slice(1)).join(' ');
-}
-
 function contextLabel(tokens: number) {
   return new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: tokens < 1_000_000 ? 0 : 2 })
     .format(tokens).replace('K', 'k');
 }
 
-export function ModelPicker({ models, selected, label, description, thinking, onThinkingChange, onChoose, onLoadSavedModels }: {
+export function ModelPicker({ id, models, selected, label, description, thinking, onThinkingChange, onChoose, onLoadSavedModels }: {
+  id: string;
   models: ModelOption[];
   selected: ModelOption | undefined;
   label: ReactNode;
@@ -28,7 +23,6 @@ export function ModelPicker({ models, selected, label, description, thinking, on
   onChoose: (option: ModelOption) => void;
   onLoadSavedModels?: () => Promise<ModelOption[]>;
 }) {
-  const id = useId();
   const trigger = useRef<HTMLButtonElement>(null);
   const panel = useRef<HTMLDivElement>(null);
   const search = useRef<HTMLInputElement>(null);
@@ -44,7 +38,7 @@ export function ModelPicker({ models, selected, label, description, thinking, on
     if (!words.length) return available.toSorted((left, right) =>
       Number(modelKey(right) === currentKey) - Number(modelKey(left) === currentKey));
     return available.filter((model) => {
-      const label = `${model.name} ${providerLabel(model.provider)} ${model.id}`.toLocaleLowerCase();
+      const label = `${model.name} ${model.providerName} ${model.provider} ${model.id}`.toLocaleLowerCase();
       return words.every((word) => label.includes(word));
     });
   }, [available, currentKey, deferredQuery]);
@@ -55,7 +49,9 @@ export function ModelPicker({ models, selected, label, description, thinking, on
       if (group) group.push(option);
       else providers.set(option.provider, [option]);
     }
-    return [...providers];
+    return [...providers].map(([provider, options]) => ({
+      provider, options, label: options[0]!.providerName,
+    }));
   }, [results]);
 
   useLayoutEffect(() => {
@@ -149,12 +145,12 @@ export function ModelPicker({ models, selected, label, description, thinking, on
           if (next) next.focus();
           else if (event.key === 'ArrowUp') search.current?.focus();
         }}>
-          {groups.length > 0 ? groups.map(([provider, options]) => <div className="model-group" key={provider}
-            role="group" aria-label={`${providerLabel(provider)} models`}>
-            <div className="model-group-label" aria-hidden="true">{providerLabel(provider)}</div>
+          {groups.length > 0 ? groups.map(({ provider, options, label }) => <div className="model-group" key={provider}
+            role="group" aria-label={`${label} models`}>
+            <div className="model-group-label" aria-hidden="true">{label}</div>
             <ul>{options.map((option) => {
               const current = currentKey === modelKey(option);
-              const description = [option.name, providerLabel(provider),
+              const description = [option.name, label,
                 option.contextWindow && `${option.contextWindow.toLocaleString()} token context`,
                 option.supportsImages && 'Supports images'].filter(Boolean).join(' · ');
               return <li key={modelKey(option)}>

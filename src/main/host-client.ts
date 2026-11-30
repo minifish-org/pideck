@@ -26,6 +26,7 @@ export class HostClient {
 
   constructor(
     private dataDir: string,
+    private readonly appVersion: string,
     private vault: CredentialVault,
     private onEvent: (owner: number, event: HostEvent) => void,
     private onRestart: () => void,
@@ -127,8 +128,10 @@ export class HostClient {
     });
     void this.vault.hasSavedCredentials().then(hasSavedCredentials => {
       if (this.process === child && !this.stopping) {
-        this.post(child, { type: "start", dataDir: this.dataDir, hasSavedCredentials, lifetimeId: this.lifetimeId,
-          closedWindows: [...this.closedWindows], automationDirectory: this.automationDirectory });
+        this.post(child, {
+          type: "start", dataDir: this.dataDir, appVersion: this.appVersion, hasSavedCredentials, lifetimeId: this.lifetimeId,
+          closedWindows: [...this.closedWindows], automationDirectory: this.automationDirectory,
+        });
       }
     });
   }
