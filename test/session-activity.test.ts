@@ -63,7 +63,7 @@ test("Durable reports background session completion and failure without opening 
       const failedView = await waitForView(runtime, failedSelection, view => view.status === "idle" && Boolean(view.error));
       assert.equal(failedView.failureTaskId, failed.taskId);
       assert.equal((await runtime.notificationActivities([failed]))[0]?.resultPreview, undefined);
-      const plan = runtime.removalPlan(failedSelection);
+      const plan = await runtime.removalPlan(failedSelection);
       await runtime.remove(failedSelection, plan.scope);
       assert.deepEqual(latest, []);
     } finally {
@@ -117,7 +117,7 @@ test("unread results survive relaunch, while reads and removals stay cleared", {
     runtime.readSessionActivity(success, result.taskId - 1);
     assert.deepEqual(runtime.sessionActivities(), unread);
     runtime.readSessionActivity(success, result.taskId);
-    const plan = runtime.removalPlan(failure);
+    const plan = await runtime.removalPlan(failure);
     await runtime.remove(failure, plan.scope);
     assert.deepEqual(runtime.sessionActivities(), []);
     await runtime.close();
@@ -289,7 +289,7 @@ test("notification previews use only the selected task's final reply, never thin
     detachFailure();
     assert.equal((await runtime.notificationActivities([failure]))[0]?.resultPreview, undefined,
       "failed tasks must not reuse a previous successful reply");
-    const plan = runtime.removalPlan(selection);
+    const plan = await runtime.removalPlan(selection);
     await runtime.remove(selection, plan.scope);
     assert.equal((await runtime.notificationActivities([result]))[0]?.resultPreview, undefined);
   } finally {

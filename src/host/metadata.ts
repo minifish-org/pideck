@@ -6,13 +6,19 @@ import type { ModelsStore, ModelsStoreEntry } from "@earendil-works/pi-ai";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { DraftImage, DraftImageRef, Project, Selection, Session, SessionActivity } from "../shared/api.js";
 import type { NotificationActivity } from "../shared/transport.js";
-import { purgeConversations, reapUnmappedConversations } from "./purge.js";
 
 type DirectoryIdentity = { directory: string; device: string; inode: string };
 type ProjectRow = DirectoryIdentity & Project;
 type SessionRow = Session & { conversationId: ConversationId; autoTitlePending: 0 | 1; titleIsExplicit: 0 | 1; startPending: 0 | 1 };
 type SessionCreation = { autoTitlePending?: boolean; titleIsExplicit?: boolean; startId?: string };
 export type StoredSessionActivity = Omit<SessionActivity, keyof Selection> & { conversationId: ConversationId };
+export type PendingRemoval = {
+  projectId: string;
+  removeProject: boolean;
+  roots: ConversationId[];
+  conversations: ConversationId[];
+};
+type RemovalRow = { projectId: string; removeProject: 0 | 1; roots: string; conversations: string };
 
 function inspectDirectory(path: string): DirectoryIdentity {
   let directory: string;
@@ -107,6 +113,14 @@ export class Metadata {
         ) STRICT;
 
         CREATE TABLE IF NOT EXISTS tool_output_cleanup (path TEXT PRIMARY KEY) STRICT;
+
+        CREATE TABLE IF NOT EXISTS pending_removal (
+          singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+          projectId TEXT NOT NULL,
+          removeProject INTEGER NOT NULL CHECK (removeProject IN (0, 1)),
+          roots TEXT NOT NULL CHECK (json_type(roots) = 'array'),
+          conversations TEXT NOT NULL CHECK (json_type(conversations) = 'array')
+        ) STRICT;
       `);
       if (!this.db.prepare("SELECT 1 FROM pragma_table_info('sessions') WHERE name = 'autoTitlePending'").get()) {
         this.db.exec("ALTER TABLE sessions ADD COLUMN autoTitlePending INTEGER NOT NULL DEFAULT 0 CHECK (autoTitlePending IN (0, 1))");
@@ -316,20 +330,82 @@ export class Metadata {
     this.db.prepare("DELETE FROM session_activity WHERE conversationId = ?").run(conversationId);
   }
 
-  removeEmptyProject(projectId: string): void {
-    const result = this.db.prepare(`
-      DELETE FROM projects WHERE id = ? AND NOT EXISTS (SELECT 1 FROM sessions WHERE projectId = ?)
-    `).run(projectId, projectId);
-    if (result.changes !== 1) throw new Error("The workspace changed. Review the removal again.");
+  private removalRow(): RemovalRow | undefined {
+    return this.db.prepare("SELECT projectId, removeProject, roots, conversations FROM pending_removal WHERE singleton = 1")
+      .get() as RemovalRow | undefined;
+  }
+
+  pendingRemoval(): PendingRemoval | undefined {
+    const row = this.removalRow();
+    if (!row) return undefined;
+    const plan = { projectId: row.projectId, removeProject: Boolean(row.removeProject),
+      roots: JSON.parse(row.roots) as ConversationId[], conversations: JSON.parse(row.conversations) as ConversationId[] };
+    this.verifyRemoval(plan);
+    return plan;
+  }
+
+  private verifyRemoval({ projectId, removeProject, roots, conversations }: PendingRemoval) {
+    this.project(projectId);
+    const rootIds = new Set(roots);
+    const affected = new Set(conversations);
+    const changed = () => new Error("The affected sessions changed. Review the removal again.");
+    if ((!removeProject && rootIds.size !== 1) || (rootIds.size === 0 && affected.size !== 0)
+      || rootIds.size !== roots.length || affected.size !== conversations.length
+      || roots.some(id => !affected.has(id)) || conversations.some(id => !Number.isSafeInteger(id) || id < 1)) throw changed();
+    const mapped = this.db.prepare(`
+      SELECT projectId, conversationId FROM sessions WHERE conversationId IN (SELECT value FROM json_each(?))
+    `).all(JSON.stringify(conversations));
+    if (mapped.some(row => row.projectId !== projectId)) throw new Error("Removal would affect sessions in another workspace.");
+    if (mapped.length !== rootIds.size || mapped.some(row => !rootIds.has(row.conversationId as ConversationId))
+      || (removeProject && this.sessionRows(projectId).length !== mapped.length)) throw changed();
+  }
+
+  // Record the intent before Durable starts deleting in its own database.
+  beginRemoval(plan: PendingRemoval): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      if (this.removalRow()) throw new Error("Another workspace removal is pending.");
+      this.verifyRemoval(plan);
+      this.db.prepare(`
+        INSERT INTO pending_removal (singleton, projectId, removeProject, roots, conversations)
+        VALUES (1, ?, ?, ?, ?)
+      `).run(plan.projectId, Number(plan.removeProject), JSON.stringify(plan.roots), JSON.stringify(plan.conversations));
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  finishRemoval(plan: PendingRemoval): void {
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const row = this.removalRow();
+      const conversations = JSON.stringify(plan.conversations);
+      if (!row || row.projectId !== plan.projectId || Boolean(row.removeProject) !== plan.removeProject
+        || row.roots !== JSON.stringify(plan.roots) || row.conversations !== conversations) {
+        throw new Error("The workspace removal does not match the recorded plan.");
+      }
+      this.verifyRemoval(plan);
+      this.db.prepare(`
+        DELETE FROM draft_images WHERE projectId = ? AND draftId IN (
+          SELECT id FROM sessions WHERE projectId = ? AND conversationId IN (SELECT value FROM json_each(?))
+        )
+      `).run(plan.projectId, plan.projectId, conversations);
+      this.db.prepare(`
+        DELETE FROM sessions WHERE projectId = ? AND conversationId IN (SELECT value FROM json_each(?))
+      `).run(plan.projectId, conversations);
+      if (plan.removeProject) this.db.prepare("DELETE FROM projects WHERE id = ?").run(plan.projectId);
+      this.db.exec("DELETE FROM pending_removal WHERE singleton = 1; COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
     this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
   }
 
-  purge(durablePath: string, projectId: string, roots: ConversationId[], removeProject: boolean, expected: ConversationId[], legacySpills: string[]) {
-    purgeConversations(this.db, durablePath, projectId, roots, removeProject, expected, legacySpills);
-  }
-
-  reapUnmapped(durablePath: string) {
-    reapUnmappedConversations(this.db, durablePath);
+  cancelRemoval(): void {
+    this.db.exec("DELETE FROM pending_removal WHERE singleton = 1");
   }
 
   outputCleanupPaths(): string[] {

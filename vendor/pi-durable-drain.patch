@@ -1,0 +1,132 @@
+diff --git a/packages/durable/src/harness/harness.ts b/packages/durable/src/harness/harness.ts
+index 38ff47d..dcb24d0 100644
+--- a/packages/durable/src/harness/harness.ts
++++ b/packages/durable/src/harness/harness.ts
+@@ -318,6 +318,11 @@ class HarnessImpl<Tool extends ToolRegistration> extends SessionImpl implements
+ 		this.#tasks.resume();
+ 	}
+ 
++	async drain(context: Context): Promise<void> {
++		this.assertUsable();
++		await this.#tasks.drain(context);
++	}
++
+ 	wake(): Wake {
+ 		this.assertUsable();
+ 		return this.#tasks.wake();
+diff --git a/packages/durable/src/harness/scheduler.ts b/packages/durable/src/harness/scheduler.ts
+index 8cb5891..6c7897c 100644
+--- a/packages/durable/src/harness/scheduler.ts
++++ b/packages/durable/src/harness/scheduler.ts
+@@ -456,6 +456,7 @@ export class TaskScheduler {
+ 	#cascadePending = false;
+ 	#unsubscribeRegistry: () => void = () => {};
+ 	#enabled = false;
++	#dispatchPaused = false;
+ 	readonly #readOnly: boolean;
+ 	#closing = false;
+ 	/** Aborted at the seal: cancels the cleanups an abort must not cancel (`closeSignal()`). */
+@@ -546,6 +547,7 @@ export class TaskScheduler {
+ 	 */
+ 	resume(): void {
+ 		if (this.#readOnly) throw new ReadOnlySession("running tasks");
++		if (this.#dispatchPaused) return;
+ 		this.#enabled = true;
+ 		this.#wakeDue();
+ 		this.#kick();
+@@ -556,6 +558,15 @@ export class TaskScheduler {
+ 		if (this.#deleting.size > 0 && this.#deletes) void this.#finishDeletion(this.#deleting);
+ 	}
+ 
++	async drain(context: Context): Promise<void> {
++		this.#dispatchPaused = true;
++		this.#enabled = false;
++		this.#scheduleWake();
++		// Every reservation registers its invocation before publishing the commit.
++		// With dispatch paused this set can only shrink; admitted steps may still commit.
++		await awaitWithContext(Promise.all([...this.#invocations.values()].map(({ done }) => done)), context);
++	}
++
+ 	/**
+ 	 * Why a live task cannot run here, if it cannot: its definition is missing, too old, or failed to migrate. A running
+ 	 * task, an abort-marked one, and one holding its outcome are never blocked.
+@@ -2084,6 +2095,7 @@ export class TaskScheduler {
+ 								return owner === undefined || !this.#keepsAbandoned(owner);
+ 							}),
+ 					);
++					if (!this.#enabled) return;
+ 					for (const record of unmarked) tx.setTask(withAbortMark(record!, "restart"));
+ 					abandoned = ids;
+ 					return;
+@@ -2093,6 +2105,7 @@ export class TaskScheduler {
+ 				// a deadline, and the wake it schedules no longer keeps a timer for a due sleep.
+ 				this.#wakeDue();
+ 				const plan = await this.#planCandidates(this.#now());
++				if (!this.#enabled) return;
+ 				// Work below an owner with cancellation intent waits for its cascade mark instead of running a phase; schedule
+ 				// the cascade, which may not have run yet.
+ 				if (plan.cascade) {
+@@ -2103,12 +2116,14 @@ export class TaskScheduler {
+ 				let snapshot: RegistrySnapshot | undefined;
+ 				let publication = 0;
+ 				for (const { record, woke } of plan.ready) {
++					if (!this.#enabled) break;
+ 					const id = record.id;
+ 					const mode = record.abortRequested ? "abort" : "run";
+ 					// Work cut off `restartLimit` times in a row would run forever: an abort handler, or a phase of a kind that
+ 					// does not end itself at the limit, ends the task `faulted` instead.
+ 					// The settings are read only for a task that was cut off at all.
+ 					const cutOff = record.restarts !== undefined && record.restarts >= this.#restartLimit();
++					if (!this.#enabled) break;
+ 					if (cutOff && (mode === "abort" || !this.#limitsRestarts(record.kind))) {
+ 						const message =
+ 							mode === "abort"
+@@ -2125,21 +2140,26 @@ export class TaskScheduler {
+ 						publication = this.#publications;
+ 						snapshot = this.#registry.snapshot();
+ 					}
++					if (!this.#enabled) break;
+ 					const resolution = this.#resolve(record, snapshot);
+ 					if (resolution.kind === "blocked") {
++						if (!this.#enabled) break;
+ 						// An abandoned task waits for its definition, so its abort handler can clean up.
+ 						if (mode === "abort" && record.abortReason === undefined) {
+ 							await this.#terminate(tx, record, { status: "orphaned", reason: resolution.reason });
+ 						}
+ 						continue;
+ 					}
++					const extension = installerOf(snapshot, resolution.task);
++					// A host callback such as a registry snapshot or migration may start shutdown.
++					if (!this.#enabled) break;
+ 					if (resolution.record !== record || record.state.status !== "running") {
+ 						tx.setTask(reserved(resolution.record, woke));
+ 					}
+ 					// Registered on the line, so marks and later reservations see it and close joins it; `#end` makes it a
+ 					// candidate again.
+ 					this.#runnable.delete(id);
+-					const invocation = this.#createInvocation(record, mode, installerOf(snapshot, resolution.task));
++					const invocation = this.#createInvocation(record, mode, extension);
+ 					reservations.push({ invocation, task: resolution.task, snapshot, publication });
+ 				}
+ 			}, this.#context);
+diff --git a/packages/durable/src/harness/types.ts b/packages/durable/src/harness/types.ts
+index 28cdf44..682bab7 100644
+--- a/packages/durable/src/harness/types.ts
++++ b/packages/durable/src/harness/types.ts
+@@ -995,9 +995,15 @@ export interface Harness extends Session {
+ 	 * Enable task scheduling. Idempotent; throws after close, and `ReadOnlySession` on a read-only Harness. Calls that
+ 	 * ask for progress enable it too: `Conversation.submit()`, `Conversation.compact()`, `Conversation.abort()`,
+ 	 * `Submission.wait()`, `waitForTask()`, `Harness.waitForIdle()`, and `Conversation.waitForIdle()`. Read-only viewers
+-	 * never do.
++	 * never do. After `drain()` dispatch stays stopped even when these calls ask for progress.
+ 	 */
+ 	resume(): void;
++	/**
++	 * Stop task dispatch until this Harness closes and wait for reservations already made to finish. Those steps can
++	 * still commit. Aborting `context` abandons this wait while leaving dispatch stopped; call `close()` to interrupt any
++	 * remaining work.
++	 */
++	drain(context: Context): Promise<void>;
+ 	/**
+ 	 * When this Session next needs a running process, from the scheduler's memory: `active` while some task can run now
+ 	 * or is running, `at` for the earliest sleep. Answers also while scheduling is paused. A host that wakes the

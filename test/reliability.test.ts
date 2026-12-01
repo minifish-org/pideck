@@ -81,7 +81,7 @@ test('native fork ancestry and host draft images survive reopen, enforce project
     assert.equal(sessions.find(item => item.id === grandchild.id)?.parentSessionId, child.id);
     assert.equal(sessions.find(item => item.id === grandchild.id)?.forkEntryId, entryId);
     assert.deepEqual(runtime.readDraftImages(ref), [image]);
-    const plan = runtime.removalPlan({ projectId: project.id, sessionId: grandchild.id });
+    const plan = await runtime.removalPlan({ projectId: project.id, sessionId: grandchild.id });
     await runtime.remove({ projectId: project.id, sessionId: grandchild.id }, plan.scope);
     assert.throws(() => runtime.readDraftImages(ref), /not found/i);
     assert.equal((await runtime.listSessions(project.id)).length, 2);

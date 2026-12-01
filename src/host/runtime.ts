@@ -6,7 +6,7 @@ import { InMemoryCredentialStore, type Api, type CredentialStore, type ImageCont
 import { getSupportedThinkingLevels, type Models } from "@earendil-works/pi-ai/models";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import {
-  AgentDoc, configure, createRegistry, defineExtension, Harness, InboxDoc, LiveDoc, section, ToolTask, UsageDoc,
+  AgentDoc, configure, createRegistry, defineExtension, DeletionRefused, Harness, InboxDoc, LiveDoc, section, ToolTask, UsageDoc,
   type Conversation, type ConversationId, type EntryId, type InputSubmissionDraft, type TaskId,
 } from "@earendil-works/pi-durable";
 import { err, ExecutionError, FileError, ok, type ShellExecOptions } from "@earendil-works/pi-durable/env";
@@ -24,9 +24,10 @@ import { branchTitle, firstSessionTitle, sessionTitle, untitledSession } from ".
 import { continueEntryKind, inputEntryKind } from "./chat-view.js";
 import { watchConversation, type ChatWatch } from "./chat-watch.js";
 import { PersistentCredentials } from "./credential-store.js";
-import { Metadata } from "./metadata.js";
+import { Metadata, type PendingRemoval } from "./metadata.js";
 import { notificationPreview } from "./notification-preview.js";
-import { conversationClosure, conversationSpillPaths, removeLegacySpills } from "./purge.js";
+import { conversationClosure, reapUnmappedConversations } from "./session-store.js";
+import { removeLegacySpills } from "./tool-output.js";
 import { advanceReleasedQueue, detachQueueEdit, discardQueueEdit, finishQueueEdit, QueueEditDoc, readQueuedInput,
   startQueueEdit, submitQueuedInput, updateQueuedInput } from "./queued-input.js";
 import { shellEnvironment } from "./shell-env.js";
@@ -36,6 +37,8 @@ import { Automation } from "./automation.js";
 import { resolveReplyImage } from "./reply-images.js";
 
 const context = BACKGROUND_CONTEXT;
+// Keep most of the utility process's shutdown deadline for storage and browser cleanup.
+export const shutdownDrainBudgetMs = 1_500;
 const processLifetime = randomUUID();
 const instructions = [
   "You are Pideck, a coding agent working in the user's selected local project.",
@@ -138,11 +141,9 @@ export class Runtime {
 
   private constructor(
     private readonly metadata: Metadata,
-    private harness: Harness,
+    private readonly harness: Harness,
     readonly models: Models,
-    private readonly durablePath: string,
     private readonly outputRoot: string,
-    private readonly openHarness: () => Promise<Harness>,
     private readonly imageProcessor: ImageProcessor,
     private readonly savedCredentials?: PersistentCredentials,
     private readonly onStorageFailure?: () => void,
@@ -166,8 +167,6 @@ export class Runtime {
     const durablePath = join(dataDir, "conversations.sqlite");
     const outputRoot = join(dataDir, "tool-output");
     try {
-      metadata.reapUnmapped(durablePath);
-      await cleanupExpiredOutput(metadata, outputRoot);
       const models = suppliedModels ?? builtinModels({
         credentials,
         modelsStore: metadata.modelsStore,
@@ -201,34 +200,31 @@ export class Runtime {
           projectInstructions,
         ],
       }));
-      async function openHarness() {
-        const storage = await openNodeSqliteStorage(durablePath);
-        const harness = await Harness.open(storage, {
-          models,
-          registry,
-          onReport: report => {
-            if (report.kind === "storage_failed") onStorageFailure?.();
-          },
-          env: ({ conversationId, cwd }) => {
-            const project = metadata.requireProject(metadata.projectOf(conversationId));
-            if (project.directory !== cwd) throw new Error("Conversation directory does not match its project.");
-            return new ToolEnvironment(cwd, join(outputRoot, String(conversationId)), automation
-              ? { runtime: automation, projectId: project.id, conversationId: String(conversationId) } : undefined);
-          },
-        }, context);
-        return harness;
-      }
-      const harness = await openHarness();
-      const runtime = new Runtime(metadata, harness, models, durablePath, outputRoot, openHarness, imageProcessor,
+      const storage = await openNodeSqliteStorage(durablePath, { secureDelete: true });
+      const harness = await Harness.open(storage, {
+        models,
+        registry,
+        onReport: report => {
+          if (report.kind === "storage_failed") onStorageFailure?.();
+        },
+        env: ({ conversationId, cwd }) => {
+          const project = metadata.requireProject(metadata.projectOf(conversationId));
+          if (project.directory !== cwd) throw new Error("Conversation directory does not match its project.");
+          return new ToolEnvironment(cwd, join(outputRoot, String(conversationId)), automation
+            ? { runtime: automation, projectId: project.id, conversationId: String(conversationId) } : undefined);
+        },
+      }, context);
+      const runtime = new Runtime(metadata, harness, models, outputRoot, imageProcessor,
         savedCredentials, onStorageFailure, lifetimeId, automation);
       for (const windowId of closedWindows) runtime.closedEditOwners.add(windowId);
       try {
-        if (await runtime.recoverSessionStarts()) {
-          await harness.close(context);
-          metadata.reapUnmapped(durablePath);
-          runtime.harness = await openHarness();
-        }
-        await runtime.recoverQueueEdits();
+        await runtime.recoverSessionStarts();
+        const pending = metadata.pendingRemoval();
+        await runtime.recoverQueueEdits(new Set(pending?.conversations));
+        if (pending) await runtime.completeRemoval(pending);
+        await reapUnmappedConversations(harness, storage, id => metadata.hasConversation(id));
+        await automation?.closeUnmapped(id => metadata.hasConversation(id));
+        await cleanupExpiredOutput(metadata, outputRoot);
         await runtime.activities.attach(runtime.harness);
         await runtime.recoverSessionTitles();
         await runtime.resumeReleasedQueues();
@@ -351,18 +347,13 @@ export class Runtime {
     }
   }
 
-  private async recoverSessionStarts(): Promise<boolean> {
-    let discarded = false;
+  private async recoverSessionStarts(): Promise<void> {
     for (const { id, conversationId } of this.metadata.pendingStarts()) {
       const conversation = await this.harness.conversation(conversationId, context);
       const accepted = await conversation?.commit(tx => tx.submissionByRequest(conversationId, id), context);
       if (accepted) this.metadata.finishSessionStart(id);
-      else {
-        this.metadata.discardSessionStart(id);
-        discarded = true;
-      }
+      else this.metadata.discardSessionStart(id);
     }
-    return discarded;
   }
 
   private async nameFromFirstMessage(sessionId: string, conversation: Conversation): Promise<void> {
@@ -519,8 +510,9 @@ export class Runtime {
     return this.metadata.listProjects().flatMap(project => this.metadata.sessionRows(project.id));
   }
 
-  private async recoverQueueEdits() {
+  private async recoverQueueEdits(removing: ReadonlySet<ConversationId>) {
     for (const row of this.conversationRows()) {
+      if (removing.has(row.conversationId)) continue;
       const held = await this.harness.snapshot(QueueEditDoc, row.conversationId, context);
       if (!held?.edit) continue;
       const foreignLifetime = held.edit.lifetimeId !== this.lifetimeId;
@@ -782,12 +774,12 @@ export class Runtime {
     });
   }
 
-  removalPlan(target: RemovalTarget): RemovalPlan {
+  async removalPlan(target: RemovalTarget): Promise<RemovalPlan> {
     const project = this.metadata.getProject(target.projectId);
     const selected = target.sessionId ? this.metadata.session(target.projectId, target.sessionId) : undefined;
     const sessions = this.metadata.sessionRows(project.id);
     const roots = selected ? [selected.conversationId] : sessions.map(row => row.conversationId);
-    const conversations = conversationClosure(this.durablePath, roots);
+    const conversations = await conversationClosure(this.harness, roots);
     const affected = new Set(conversations);
     if (conversations.some(id => this.metadata.hasConversation(id) && this.metadata.projectOf(id) !== project.id)) {
       throw new Error("Removal would affect sessions in another workspace.");
@@ -800,13 +792,13 @@ export class Runtime {
         .map(({ id, title }) => ({ id, title }))
       : [];
     const scope = createHash("sha256")
-      .update(JSON.stringify([target.projectId, target.sessionId, conversations, [...sessionIds].sort()]))
+      .update(JSON.stringify([target.projectId, target.sessionId, [...sessionIds].sort()]))
       .digest("hex");
     return { scope, name: selected?.title ?? project.name, directory: project.directory,
       sessionCount: sessionIds.length, roots, conversations, sessionIds, blockingBranches };
   }
 
-  remove(target: RemovalTarget, scope: string, prepare?: (reopenHarness: boolean) => Promise<void>): Promise<RemovalResult> {
+  remove(target: RemovalTarget, scope: string, prepare?: () => Promise<void>): Promise<RemovalResult> {
     if (this.removing || this.closing) return Promise.reject(new Error("Another workspace operation is finishing."));
     const removal = this.performRemoval(target, scope, prepare);
     this.removing = removal;
@@ -814,62 +806,45 @@ export class Runtime {
     return removal;
   }
 
-  private async performRemoval(target: RemovalTarget, scope: string, prepare?: (reopenHarness: boolean) => Promise<void>): Promise<RemovalResult> {
+  private async performRemoval(target: RemovalTarget, scope: string, prepare?: () => Promise<void>): Promise<RemovalResult> {
     await Promise.allSettled(this.admissions);
-    const plan = this.removalPlan(target);
+    const plan = await this.removalPlan(target);
     if (plan.blockingBranches.length) throw new Error("Remove this session’s branches first.");
     if (plan.scope !== scope) throw new Error("The affected sessions changed. Review the removal again.");
-    if (plan.conversations.length === 0 && !target.sessionId) {
-      await prepare?.(false);
-      await this.automation?.closeProject(target.projectId);
-      this.metadata.removeEmptyProject(target.projectId);
-      return { sessionIds: [] };
-    }
-    const affected = new Set(plan.conversations);
-    const inspection = await this.harness.inspect(context);
-    if (inspection.tasks.some(task => !affected.has(task.record.conversationId))) {
-      throw new Error("Finish or stop work in other sessions before removing this item.");
-    }
+    await prepare?.();
+    const pending = { projectId: target.projectId, removeProject: !target.sessionId,
+      roots: plan.roots, conversations: plan.conversations };
+    this.metadata.beginRemoval(pending);
+    const clean = await this.completeRemoval(pending);
+    return {
+      sessionIds: plan.sessionIds,
+      ...(clean ? {} : { warning: "Removed. Some browser or tool output files could not be cleared. Pideck will retry when reopened." }),
+    };
+  }
+
+  private async completeRemoval(plan: PendingRemoval): Promise<boolean> {
     const stop = withCancel(context);
     const timeout = setTimeout(() => stop.cancel(), 20_000);
     try {
-      // Native forks are independent conversations. Each affected run must stop.
-      await Promise.all(plan.conversations.map(async id => {
-        const conversation = await this.harness.conversation(id, stop.context);
-        if (conversation) await conversation.commit(tx => discardQueueEdit(tx, conversation.id), stop.context);
-        await conversation?.abort(stop.context, { background: true });
-      }));
+      await this.harness.deleteConversations(plan.roots, stop.context);
+      this.metadata.finishRemoval(plan);
+    } catch (error) {
+      // This refusal is raised before the native closing commit. Other failures
+      // can leave a durable deletion in progress; replay the saved intent on open.
+      if (error instanceof DeletionRefused) this.metadata.cancelRemoval();
+      else this.onStorageFailure?.();
+      throw error;
     } finally {
       clearTimeout(timeout);
       stop.cancel();
     }
-    await prepare?.(true);
-    await Promise.all(plan.conversations.map(id => this.automation?.closeConversation(String(id))));
-    if (!target.sessionId) await this.automation?.closeProject(target.projectId);
-    this.activities.detach();
-    await this.harness.close(context);
-    let clean = true;
-    try {
-      const legacySpills = conversationSpillPaths(this.durablePath, plan.conversations);
-      this.metadata.purge(this.durablePath, target.projectId, plan.roots, !target.sessionId, plan.conversations, legacySpills);
-      this.activities.forget(plan.conversations);
-      clean = await cleanupExpiredOutput(this.metadata, this.outputRoot);
-    } finally {
-      try {
-        this.harness = await this.openHarness();
-        await this.recoverQueueEdits();
-        await this.activities.attach(this.harness);
-        await this.resumeReleasedQueues();
-        this.harness.resume();
-      } catch (error) {
-        this.onStorageFailure?.();
-        throw error;
-      }
-    }
-    return {
-      sessionIds: plan.sessionIds,
-      ...(clean ? {} : { warning: "Removed. Some tool output files could not be cleared. Pideck will retry when reopened." }),
-    };
+    this.activities.forget(plan.conversations);
+    const [files, ...browsers] = await Promise.allSettled([
+      cleanupExpiredOutput(this.metadata, this.outputRoot),
+      ...(plan.removeProject ? [this.automation?.closeProject(plan.projectId)]
+        : plan.conversations.map(id => this.automation?.closeConversation(String(id)))),
+    ]);
+    return files.status === "fulfilled" && files.value && browsers.every(result => result.status === "fulfilled");
   }
 
   private assertWritable() {
@@ -936,15 +911,27 @@ export class Runtime {
     return watchConversation(this.harness, conversation, emit, onError, readingEntryId);
   }
 
-  close(): Promise<void> {
+  close(drainUntil = performance.now() + shutdownDrainBudgetMs): Promise<void> {
     // Set the gate before draining accepted writes. A send may still be
     // validating credentials and not have appeared in the task graph yet.
     this.closing ??= Promise.resolve().then(async () => {
       await this.removing?.catch(() => {});
       await Promise.allSettled(this.admissions);
-      this.activities.detach();
-      try { await this.harness.close(context); }
-      finally { await this.automation?.closeAll(); }
+      const stop = withCancel(context);
+      const remaining = drainUntil - performance.now();
+      const timeout = remaining > 0 ? setTimeout(() => stop.cancel(), remaining) : undefined;
+      if (!timeout) stop.cancel();
+      try {
+        await this.harness.drain(stop.context);
+      } catch (error) {
+        if (!stop.context.abortSignal?.aborted) throw error;
+      } finally {
+        clearTimeout(timeout);
+        stop.cancel();
+        this.activities.detach();
+        try { await this.harness.close(context); }
+        finally { await this.automation?.closeAll(); }
+      }
     }).finally(() => this.metadata.close());
     return this.closing;
   }

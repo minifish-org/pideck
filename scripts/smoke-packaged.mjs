@@ -1298,12 +1298,24 @@ try {
   await reopenedPage.getByRole("button", { name: "Smoke session", exact: true }).click();
   await reopenedPage.evaluate(sessionId => {
     window.pideck.onEvent(event => {
-      if (event.type === "chat:reset" && event.sessionId === sessionId) document.documentElement.dataset.survivorReattached = "true";
+      if (event.type === "chat:reset" && event.sessionId === sessionId) document.documentElement.dataset.survivorReset = "true";
     });
   }, conversation.id);
-  await removeFromMenu(reopenedPage, branch, 'session');
-  await branch.waitFor({ state: "detached" });
-  await reopenedPage.waitForFunction(() => document.documentElement.dataset.survivorReattached === "true");
+  const removalStream = "Queue hold REMOVE";
+  try {
+    await reopenedPrompt.fill(removalStream);
+    await reopenedPage.getByRole("button", { name: "Send", exact: true }).click();
+    await modelServer.waitForGate(removalStream);
+    await reopenedPage.getByText(`${removalStream}: current run`, { exact: true }).waitFor();
+    await removeFromMenu(reopenedPage, branch, 'session');
+    await branch.waitFor({ state: "detached" });
+    await reopenedPage.getByText(`${removalStream}: current run`, { exact: true }).waitFor();
+    assert.equal(await reopenedPage.locator("html").getAttribute("data-survivor-reset"), null);
+  } finally {
+    modelServer.releaseGate(removalStream);
+  }
+  await reopenedPage.getByText(`${removalStream}: current run finished.`, { exact: true }).waitFor();
+  assert.equal(await reopenedPage.locator("html").getAttribute("data-survivor-reset"), null);
   await reopenedPage.getByText("Recovered after host restart.", { exact: true }).waitFor();
   await reopenedPage.getByRole("button", { name: "Terminal", exact: true }).click();
   await reopenedPage.getByText("Shell running").waitFor();

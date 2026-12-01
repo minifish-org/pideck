@@ -3,7 +3,7 @@ import type { Credential } from "@earendil-works/pi-ai";
 import { AuthFlows } from "./auth-flows";
 import { PersistentCredentials } from "./credential-store";
 import { join } from "node:path";
-import { Runtime } from "./runtime";
+import { Runtime, shutdownDrainBudgetMs } from "./runtime";
 import type { ChatWatch } from "./chat-watch";
 import { listChanges, readPatch, watchChanges } from "./review";
 import { readMessageFile, resolveMessageFile } from "./message-links";
@@ -76,6 +76,10 @@ function requireOpenWorkspace(projectId: string) {
   if (removing?.projectId === projectId && !removing.sessionId) throw new Error("This workspace is being removed.");
 }
 
+function matchesRemoval(target: RemovalTarget, projectId: string, sessionId?: string) {
+  return target.projectId === projectId && (!target.sessionId || target.sessionId === sessionId);
+}
+
 async function runReview<T>(runtime: Runtime, owner: number, projectId: string,
   read: (cwd: string, signal: AbortSignal) => Promise<T>, requestId?: string, sessionId?: string) {
   requireOpenWorkspace(projectId);
@@ -102,19 +106,17 @@ async function executeRemoval(runtime: Runtime, target: RemovalTarget, scope: st
   const detached: { owner: number; projectId: string; sessionId: string }[] = [];
   let result: RemovalResult | undefined;
   try {
-    result = await runtime.remove(target, scope, async reopenHarness => {
-      // Purging reopens the shared store: stop every image-history reader,
-      // including readers in other projects, before that store is closed.
-      const jobs = [...reviews].flatMap(([projectId, jobs]) => [...jobs].filter(job =>
-        (reopenHarness && job.sessionId) || (projectId === target.projectId && (!target.sessionId || job.sessionId === target.sessionId))));
+    result = await runtime.remove(target, scope, async () => {
+      const jobs = [...(reviews.get(target.projectId) ?? [])].filter(job =>
+        matchesRemoval(target, target.projectId, job.sessionId));
       for (const job of jobs) job.controller.abort(new Error("Preview stopped for workspace removal."));
       await Promise.all([
         ...(!target.sessionId ? [terminals.closeProject(target.projectId)] : []),
         Promise.allSettled(jobs.map(job => job.pending)),
       ]);
-      if (!reopenHarness) return;
       for (const [owner, owned] of watches) {
         for (const [subscriptionId, { projectId, sessionId }] of owned) {
+          if (!matchesRemoval(target, projectId, sessionId)) continue;
           detached.push({ owner, projectId, sessionId });
           unwatch(owner, subscriptionId);
         }
@@ -138,8 +140,9 @@ async function executeRemoval(runtime: Runtime, target: RemovalTarget, scope: st
 async function handle(request: HostRequest): Promise<unknown> {
   const { owner, windowId = owner, command, payload } = request;
   if (!runtime || !auth || closing || (closedOwners.has(owner) && command !== "owner:close")) throw new Error("The workspace host is closed.");
-  if (removing && (command === "chat:watch" || command === "chat:earlier" || command === "chat:image" || command === "chat:reply-image")) {
-    throw new Error("The conversation store is finishing a removal.");
+  if (removing && (command === "chat:watch" || command === "chat:earlier" || command === "chat:image" || command === "chat:reply-image")
+      && matchesRemoval(removing, payload.projectId, payload.sessionId)) {
+    throw new Error("This conversation is being removed.");
   }
   switch (command) {
     case "host:status": {
@@ -154,7 +157,7 @@ async function handle(request: HostRequest): Promise<unknown> {
       return runtime.addProject(payload.directory);
     case "removal:plan": {
       if (removing) throw new Error("Another removal is already in progress.");
-      const { scope, name, directory, sessionCount, blockingBranches } = runtime.removalPlan(payload);
+      const { scope, name, directory, sessionCount, blockingBranches } = await runtime.removalPlan(payload);
       return { scope, name, directory, sessionCount, blockingBranches };
     }
     case "removal:execute":
@@ -406,6 +409,7 @@ port.on("message", ({ data }: { data: ToHost }) => {
     );
   } else if (data.type === "shutdown" && !closing) {
     closing = true;
+    const drainUntil = performance.now() + shutdownDrainBudgetMs;
     for (const jobs of reviews.values()) for (const job of jobs) job.controller.abort();
     const owners = new Set([...watches.keys(), ...activityWatches.keys(), ...reviewWatches.keys()]);
     void (async () => {
@@ -420,7 +424,7 @@ port.on("message", ({ data }: { data: ToHost }) => {
       // A failed detach must not prevent the store from flushing/closing. Keep
       // each failure visible to main so an updater never treats it as success.
       await settle([() => runtime?.detachQueueEdits()]);
-      await settle([() => runtime?.close()]);
+      await settle([() => runtime?.close(drainUntil)]);
       shutdownReceipt = errors.length ? { error: errors.map(messageOf).join("\n") } : {};
       try { send({ type: "shutdown:complete", ...shutdownReceipt }); }
       catch { process.exit(1); }

@@ -504,7 +504,9 @@ test("an unfinished generation resumes after closing and reopening the SQLite st
   const resumed = Promise.withResolvers<void>();
   const finish = Promise.withResolvers<void>();
   try {
-    faux.setResponses([async () => {
+    faux.setResponses([async (_request, options) => {
+      assert.ok(options?.signal);
+      options.signal.addEventListener("abort", () => release.resolve(), { once: true });
       started.resolve();
       await release.promise;
       return fauxAssistantMessage("Old generation.");
@@ -518,10 +520,8 @@ test("an unfinished generation resumes after closing and reopening the SQLite st
     assert.equal(otherView.runStartedAt, undefined);
     const reattached = await waitForView(runtime, selection, () => true);
     assert.equal(reattached.runStartedAt, original.runStartedAt);
-    // Let the in-flight test provider settle when Durable aborts its stream on close.
-    const closing = runtime.close();
-    release.resolve();
-    await closing;
+    // The provider outlives the grace period and settles when native close aborts it.
+    await runtime.close(performance.now() + 75);
 
     faux.setResponses([async () => {
       resumed.resolve();

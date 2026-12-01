@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { once } from "node:events";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -116,10 +117,16 @@ test("an image-only queue edit returns every attachment and permits saving witho
 
 test("a held input survives host recovery while the interrupted main run continues to its answer", async () => {
   const f = await fixture();
-  const release = Promise.withResolvers<void>();
   const started = Promise.withResolvers<void>();
   try {
-    f.faux.setResponses([async () => { started.resolve(); await release.promise; return fauxAssistantMessage("Interrupted answer."); }]);
+    f.faux.setResponses([async (_request, options) => {
+      const signal = options?.signal;
+      started.resolve();
+      assert.ok(signal);
+      if (!signal.aborted) await once(signal, "abort");
+      signal.throwIfAborted();
+      return fauxAssistantMessage("Interrupted answer.");
+    }]);
     const main = f.input("Current interrupted work");
     const target = { ...f.input("Original held input"), delivery: "follow-up" as const };
     await f.runtime.send(main); await started.promise;
@@ -127,7 +134,7 @@ test("a held input survives host recovery while the interrupted main run continu
     const queued = await waitForView(f.runtime, f.selection, view => view.queued?.length === 1);
     const edit = { ...f.selection, id: queued.queued![0].id, token: randomUUID() };
     await f.runtime.startQueueEdit(edit, 5);
-    const closing = f.runtime.close(); release.resolve(); await closing;
+    await f.runtime.close(performance.now());
     f.faux.setResponses([fauxAssistantMessage("Recovered current work."), fauxAssistantMessage("Original held input finished.")]);
     await f.reopen();
     const waiting = await waitForView(f.runtime, f.selection, view => view.status === "idle" && textIn(view, "Recovered current work."));
@@ -137,7 +144,7 @@ test("a held input survives host recovery while the interrupted main run continu
     await f.runtime.finishQueueEdit(edit, 5);
     const done = await waitForView(f.runtime, f.selection, view => view.status === "idle" && textIn(view, "Original held input finished."));
     assert.deepEqual(done.messages.filter(message => message.role === "user").map(message => message.requestId), [main.requestId, target.requestId]);
-  } finally { release.resolve(); await f.close(); }
+  } finally { await f.close(); }
 });
 
 test("closing an editing window while its claim is in flight cannot leave an unclaimable hold", async () => {
@@ -192,7 +199,7 @@ for (const removeProject of [false, true]) {
       release.resolve();
       await waitForView(f.runtime, f.selection, view => view.status === "idle" && textIn(view, "Main finished."));
       const targetRemoval = removeProject ? { projectId: f.project.id } : f.selection;
-      const plan = f.runtime.removalPlan(targetRemoval);
+      const plan = await f.runtime.removalPlan(targetRemoval);
       const removed = await f.runtime.remove(targetRemoval, plan.scope);
       assert.ok(removed.sessionIds.includes(f.selection.sessionId));
       await assert.rejects(f.runtime.finishQueueEdit({ ...edit, text: "Stale finish" }, 1), /not found/);

@@ -228,6 +228,11 @@ export class Automation {
     await Promise.all([...this.profiles].filter(([, profile]) => profile.value.projectId === projectId).map(([id]) => this.closeConversation(id)));
   }
 
+  async closeUnmapped(isMapped: (conversationId: number) => boolean) {
+    const unmapped = [...this.profiles.keys()].filter(id => !isMapped(Number(id)));
+    await Promise.allSettled(unmapped.map(id => this.closeConversation(id)));
+  }
+
   async closeAll() {
     await Promise.all([...this.preparing.values()]);
     await Promise.all([...this.profiles.keys()].map(id => this.closeConversation(id)));

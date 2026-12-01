@@ -30,7 +30,7 @@
   "dependencies": {
     "@earendil-works/chord": "1.7.0",
     "@earendil-works/pi-ai": "1.7.0",
-    "@earendil-works/pi-durable": "1.7.0",
+    "@earendil-works/pi-durable": "file:vendor/pi-durable-1.7.0-pideck.1.tgz",
     "diff": "9.0.0",
     "node-pty": "1.1.0"
   },

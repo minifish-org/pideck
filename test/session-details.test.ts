@@ -128,7 +128,7 @@ test("native session usage and manual compaction preserve history and settle at 
     faux.setResponses([holdSummaryUntilAbort(removeStarted.resolve)]);
     const removedCompaction = runtime.compact(selection);
     await removeStarted.promise;
-    const plan = runtime.removalPlan(selection);
+    const plan = await runtime.removalPlan(selection);
     await runtime.remove(selection, plan.scope);
     assert.equal(await removedCompaction, "cancelled");
     await assert.rejects(runtime.sessionUsage(selection), /Session not found/);

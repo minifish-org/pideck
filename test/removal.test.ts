@@ -48,7 +48,7 @@ test("removing an active session stops Bash and purges its owned overflow log, t
     await runtime.send(fixture.input(selection, "Start a cancellable tool."));
     await active;
     const pid = Number(await readFile(join(directory, "bash-pid"), "utf8"));
-    const plan = runtime.removalPlan(selection);
+    const plan = await runtime.removalPlan(selection);
     assert.deepEqual((await runtime.remove(selection, plan.scope)).sessionIds, [target.id]);
     if (process.platform !== "win32") assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
     await assert.rejects(readFile(join(directory, "should-not-exist")), { code: "ENOENT" });
@@ -57,7 +57,7 @@ test("removing an active session stops Bash and purges its owned overflow log, t
     assert.equal((await waitForView(runtime, independentSelection, () => true)).status, "idle");
 
     const workspace = { projectId: project.id };
-    const projectPlan = runtime.removalPlan(workspace);
+    const projectPlan = await runtime.removalPlan(workspace);
     assert.deepEqual((await runtime.remove(workspace, projectPlan.scope)).sessionIds, [independent.id]);
     await runtime.close();
     runtime = await fixture.open();
@@ -73,7 +73,7 @@ test("removing an active session stops Bash and purges its owned overflow log, t
   }
 });
 
-test("parent sessions require branch-first removal and an empty workspace can be removed during unrelated work", async () => {
+test("parent sessions require branch-first removal and unrelated removals keep the active Bash process and watch", async () => {
   const root = await mkdtemp(join(tmpdir(), "pideck-remove-forks-"));
   const directory = join(root, "workspace");
   const emptyDirectory = join(root, "empty");
@@ -93,36 +93,47 @@ test("parent sessions require branch-first removal and an empty workspace can be
     const fork = await runtime.fork(selection, point);
     const child = { ...selection, sessionId: fork.id };
     const nested = await runtime.fork(child, point);
-    const blockedPlan = runtime.removalPlan(selection);
+    const blockedPlan = await runtime.removalPlan(selection);
     assert.deepEqual(blockedPlan.blockingBranches, [
       { id: nested.id, title: nested.title }, { id: fork.id, title: fork.title },
     ]);
     await assert.rejects(runtime.remove(selection, blockedPlan.scope), /branches first/i);
     const grandchild = { ...selection, sessionId: nested.id };
-    await runtime.remove(grandchild, runtime.removalPlan(grandchild).scope);
-    const childPlan = runtime.removalPlan(child);
+    await runtime.remove(grandchild, (await runtime.removalPlan(grandchild)).scope);
+    const childPlan = await runtime.removalPlan(child);
     await runtime.remove(child, childPlan.scope);
-    assert.equal(runtime.removalPlan(selection).sessionCount, 1);
+    assert.equal((await runtime.removalPlan(selection)).sessionCount, 1);
 
     const empty = runtime.addProject(emptyDirectory);
     const other = runtime.addProject(otherDirectory);
     const otherSession = await runtime.createSession(other.id);
     await writeFile(join(emptyDirectory, "keep.txt"), "keep");
-    fixture.faux.setResponses([toolResponse("bash", { command: "echo unrelated-live; sleep 30" })]);
+    fixture.faux.setResponses([
+      toolResponse("bash", {
+        command: 'printf "%s\\n" "$$" > unrelated-pid; echo unrelated-live; while [ ! -f continue-removal ]; do sleep 0.05; done; echo unrelated-finished',
+      }),
+      fauxAssistantMessage("Unrelated work finished."),
+    ]);
     const running = waitForView(runtime, selection, view => view.messages.some(message => message.blocks.some(
       block => block.type === "tool" && block.status === "running" && block.output?.includes("unrelated-live"),
     )));
-    await runtime.send(fixture.input(selection, "Keep running during empty workspace removal."));
+    await runtime.send(fixture.input(selection, "Keep running during removal in another workspace."));
     await running;
-    const blocked = { projectId: other.id, sessionId: otherSession.id };
-    await assert.rejects(runtime.remove(blocked, runtime.removalPlan(blocked).scope), /work in other sessions/i);
-    assert.equal((await runtime.listSessions(other.id))[0]?.id, otherSession.id);
+    const pid = Number(await readFile(join(directory, "unrelated-pid"), "utf8"));
+    const completed = waitForView(runtime, selection, view => view.status === "idle" && textIn(view, "Unrelated work finished."));
+    const unrelated = { projectId: other.id, sessionId: otherSession.id };
+    assert.deepEqual((await runtime.remove(unrelated, (await runtime.removalPlan(unrelated)).scope)).sessionIds, [otherSession.id]);
+    assert.deepEqual(await runtime.listSessions(other.id), []);
     const target = { projectId: empty.id };
-    await runtime.remove(target, runtime.removalPlan(target).scope);
+    await runtime.remove(target, (await runtime.removalPlan(target)).scope);
     const stillRunning = await waitForView(runtime, selection, () => true);
     assert.equal(stillRunning.status, "running");
     assert.equal(await readFile(join(emptyDirectory, "keep.txt"), "utf8"), "keep");
-    await runtime.cancel(selection);
+    if (process.platform !== "win32") assert.doesNotThrow(() => process.kill(pid, 0));
+    await writeFile(join(directory, "continue-removal"), "");
+    assert.ok((await completed).messages.some(message => message.blocks.some(block =>
+      block.type === "tool" && block.output?.includes("unrelated-finished"))));
+    assert.equal(Number(await readFile(join(directory, "unrelated-pid"), "utf8")), pid);
   } finally {
     await runtime.close();
     await rm(root, { recursive: true, force: true });
