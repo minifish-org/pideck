@@ -1,13 +1,17 @@
 import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { runApp } from "tui";
-import { Workspace } from "../ui/WorkspaceView";
+import { matchesShortcut, runApp } from "tui";
+import type { CredentialStore } from "@earendil-works/pi-ai";
+import { Workspace } from "./TerminalWorkspaceView";
 import { createTerminalController } from "./controller";
+import { launchDesktopTerminal } from "./desktop-launch";
 import { createTerminalView } from "./renderer";
 import { createTerminalWorkspace, defaultTerminalWorkspaceDirectory } from "./workspace";
 import type { TerminalWorkspace } from "./workspace";
+export { openTerminalCredentials } from "./credentials";
 
 const help = `Usage: npm run start:tui -- [project-directory] [options]
 
@@ -16,18 +20,20 @@ const help = `Usage: npm run start:tui -- [project-directory] [options]
   --session <id>          Open a session from the selected project
   --model <provider/id>   Choose a configured model
   --data-dir <path>       Use a different local workspace directory
+  --env-only             Use environment credentials without unlocking saved connections
   -h, --help             Show usage
 
 Tab changes focus. Use the wheel or arrow keys in the conversation to scroll.
 Enter sends a message. Shift+Enter or Ctrl+J inserts a newline.
+Escape closes an open workspace panel.
 Ctrl+C closes the terminal client.
 `;
 
 const gracefulSignals = ["SIGINT", "SIGTERM"] as const;
 
-function runTerminal(view: Parameters<typeof runApp>[0]["view"]) {
+function openTerminalView(view: Parameters<typeof runApp>[0]["view"], closePanel: () => boolean) {
   const previous = gracefulSignals.map(signal => process.listeners(signal));
-  const terminal = runApp({ view, mouse: true });
+  const terminal = runApp({ view, mouse: true, keys: key => matchesShortcut(key, "escape") && closePanel() });
   const immediateExitHandlers = gracefulSignals.map((signal, index) =>
     process.listeners(signal).filter(listener => !previous[index].includes(listener)));
   // tui restores the terminal and exits immediately for OS signals. The local
@@ -65,8 +71,13 @@ async function chooseProject(workspace: TerminalWorkspace, input: string, trust:
   }
 }
 
-async function main() {
+export async function runTerminal(args: string[], options: {
+  dataDir?: string;
+  appVersion?: string;
+  openCredentials?: () => Promise<CredentialStore>;
+} = {}) {
   const { positionals, values } = parseArgs({
+    args,
     allowPositionals: true,
     options: {
       project: { type: "string", short: "p" },
@@ -74,6 +85,7 @@ async function main() {
       session: { type: "string" },
       model: { type: "string" },
       "data-dir": { type: "string" },
+      "env-only": { type: "boolean" },
       help: { type: "boolean", short: "h" },
     },
   });
@@ -95,16 +107,18 @@ async function main() {
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
     throw new Error("Run the terminal client from an interactive terminal.");
   }
+  const dataDir = options.dataDir ?? (values["data-dir"] ? resolve(values["data-dir"]) : defaultTerminalWorkspaceDirectory());
+  const openCredentials = values["env-only"] ? undefined : options.openCredentials;
+  if (!values["env-only"] && !openCredentials && await launchDesktopTerminal(args, dataDir)) return;
 
   const cancellation = new AbortController();
   let signalExit: number | undefined;
   const interrupt = () => { signalExit = 130; cancellation.abort(); };
   const terminate = () => { signalExit = 143; cancellation.abort(); };
-  process.once("SIGINT", interrupt);
-  process.once("SIGTERM", terminate);
+  process.on("SIGINT", interrupt);
+  process.on("SIGTERM", terminate);
   try {
-    const dataDir = values["data-dir"] ? resolve(values["data-dir"]) : defaultTerminalWorkspaceDirectory();
-    const host = await createTerminalWorkspace({ dataDir });
+    const host = await createTerminalWorkspace({ dataDir, appVersion: options.appVersion, openCredentials });
     try {
       cancellation.signal.throwIfAborted();
       const project = projectPath ? await chooseProject(host, projectPath, values.trust === true, cancellation.signal) : undefined;
@@ -116,24 +130,38 @@ async function main() {
         await workspace.start();
         cancellation.signal.throwIfAborted();
         const view = createTerminalView(() => Workspace({ state: workspace.getState(), actions: workspace.actions }));
-        const { terminal, dispose } = runTerminal(view);
-        const unsubscribe = workspace.subscribe(terminal.redraw);
+        const { terminal, dispose } = openTerminalView(view, workspace.actions.closePanel);
+        let clock: ReturnType<typeof setInterval> | undefined;
+        function redraw() {
+          const { conversation, panel, run } = workspace.getState();
+          const timing = conversation.view;
+          if (!panel && run.showRunClock && timing?.runStartedAt !== undefined && timing.runEndedAt === undefined) {
+            clock ??= setInterval(terminal.redraw, 1_000);
+          } else if (clock) {
+            clearInterval(clock);
+            clock = undefined;
+          }
+          terminal.redraw();
+        }
+        const unsubscribe = workspace.subscribe(redraw);
+        redraw();
         cancellation.signal.addEventListener("abort", terminal.stop, { once: true });
         try {
           process.exitCode = await terminal.done();
         } finally {
           cancellation.signal.removeEventListener("abort", terminal.stop);
           unsubscribe();
+          clearInterval(clock);
           dispose();
         }
       } finally {
-        workspace.dispose();
+        await workspace.dispose();
       }
     } finally {
       await host.close();
     }
   } catch (error) {
-    if (!cancellation.signal.aborted) throw error;
+    if (!cancellation.signal.aborted || !(error instanceof Error && error.name === "AbortError")) throw error;
   } finally {
     process.off("SIGINT", interrupt);
     process.off("SIGTERM", terminate);
@@ -141,7 +169,15 @@ async function main() {
   }
 }
 
-await main().catch((error: unknown) => {
-  process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-  process.exitCode = 1;
-});
+export async function startTerminal(args: string[]) {
+  try {
+    await runTerminal(args);
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+    process.exitCode = 1;
+  }
+}
+
+if (!process.versions.electron && process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  await startTerminal(process.argv.slice(2));
+}

@@ -1,11 +1,12 @@
 import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, net, powerMonitor, protocol, safeStorage, session, shell } from "electron";
 import type { IpcMainInvokeEvent, MessageBoxOptions } from "electron";
 import { mkdir, stat } from "node:fs/promises";
-import { join, resolve, sep } from "node:path";
+import { isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { eventChannel, invokeChannel, menuStateChannel, type RemovalTarget } from "../shared/transport";
 import { safeAuthUrl } from "../host/auth-flows";
 import { CredentialVault } from "./credentials";
+import { terminalAppFlag, terminalAppProfile } from "../shared/terminal-launch";
 import { HostClient } from "./host-client";
 import { installDesktopMenu, isMenuState } from "./menu";
 import { checkForUpdate, releasesPage } from "./update-check";
@@ -21,6 +22,7 @@ import { activityNotificationLaunchId } from "./activity-notifications";
 import { loadMacUpdater, type MacUpdater, type NativeUpdateEvent } from "./mac-updater";
 import { UpdateInstallation } from "./update-install";
 import { RendererRecovery } from "./renderer-recovery";
+import { DraftFlush } from "./draft-flush";
 
 const appUrl = "pideck://app/index.html";
 const root = fileURLToPath(new URL("../renderer", import.meta.url));
@@ -37,10 +39,16 @@ const csp = [
   "frame-ancestors 'none'",
 ].join("; ");
 
-protocol.registerSchemesAsPrivileged([
-  { scheme: "pideck", privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } },
-]);
 app.enableSandbox();
+const args = process.argv.slice(app.isPackaged ? 1 : 2);
+const terminalMode = args[0] === terminalAppFlag;
+if (terminalMode) {
+  if (process.platform === "darwin") app.setActivationPolicy("prohibited");
+} else {
+  protocol.registerSchemesAsPrivileged([
+    { scheme: "pideck", privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } },
+  ]);
+}
 
 let mainWindow: BrowserWindow | undefined;
 let desktopMenu: ReturnType<typeof installDesktopMenu> | undefined;
@@ -68,6 +76,7 @@ let updaterStartupError: unknown;
 let updateInstallation: UpdateInstallation | undefined;
 let preparingUpdate = false;
 let pendingUpdateInstall = false;
+const draftFlush = new DraftFlush();
 
 function refreshUpdateMenu() {
   const item = Menu.getApplicationMenu()?.getMenuItemById("check-for-updates");
@@ -147,6 +156,16 @@ async function openResult(selection: Selection) {
   if (session && !exiting) navigate(project, session, true);
 }
 
+function canFlushDrafts(window: BrowserWindow): boolean {
+  return window === mainWindow && desktopReady && !window.isDestroyed()
+    && !window.webContents.isDestroyed() && !window.webContents.isCrashed();
+}
+
+function saveOpenDrafts(window = mainWindow): Promise<void> {
+  if (!window || shuttingDown || !canFlushDrafts(window)) return Promise.resolve();
+  return draftFlush.start(owner, event => window.webContents.send(eventChannel, event));
+}
+
 function shutdownHost() {
   if (exiting || !host) return;
   const client = host;
@@ -158,23 +177,22 @@ function shutdownHost() {
     shutdownComplete = true;
     app.quit();
   };
-  const closing = client.close();
-  const pending = [closing, windowState.flush(), appearance.flush()] as const;
-  if (!macUpdater) {
-    void Promise.allSettled(pending).finally(finish);
-    return;
-  }
-  // Sparkle may have a user-approved install waiting for ordinary app quit.
-  // Termination is therefore also an installation boundary, even when this
-  // particular Quit was not initiated by the updater's relaunch callback.
-  void Promise.all(pending).then(([closed]) => {
-    if (closed.status !== "graceful") throw new Error(`${workspaceCloseFailure(closed)}\n\nPideck will stay open.`);
+  let closingHost = false;
+  void (async () => {
+    await saveOpenDrafts();
+    closingHost = true;
+    const pending = [client.close(), windowState.flush(), appearance.flush()] as const;
+    if (macUpdater) {
+      // Sparkle may have a user-approved install waiting for ordinary app quit.
+      const [closed] = await Promise.all(pending);
+      if (closed.status !== "graceful") throw new Error(`${workspaceCloseFailure(closed)}\n\nPideck will stay open.`);
+    } else await Promise.allSettled(pending);
     finish();
-  }).catch(async error => {
+  })().catch(async error => {
     exiting = false;
     shutdownComplete = false;
     let message = error instanceof Error ? error.message : "The workspace could not close safely.";
-    try { await client.reopenAfterClose(); }
+    try { if (closingHost) await client.reopenAfterClose(); }
     catch (recovery) { message += `\n\n${recovery instanceof Error ? recovery.message : "The workspace could not reopen."}`; }
     revealWindow();
     refreshUpdateMenu();
@@ -264,6 +282,7 @@ function openWindow(activate = false) {
     void host?.request(windowOwner, "owner:close", { preserveQueueEdits }, windowId).catch(() => {});
   };
   window.webContents.on("did-navigate", () => {
+    draftFlush.cancel(windowOwner);
     desktopReady = false;
     visibleContext = { viewing: false };
     contextVersion++;
@@ -273,6 +292,7 @@ function openWindow(activate = false) {
   const recovery = new RendererRecovery();
   let recovering = false;
   window.webContents.on("render-process-gone", () => {
+    draftFlush.cancel(windowOwner);
     desktopReady = false;
     visibleContext = { viewing: false };
     contextVersion++;
@@ -305,8 +325,26 @@ function openWindow(activate = false) {
   window.on("resize", capture);
   window.on("maximize", capture);
   window.on("unmaximize", capture);
-  window.on("close", () => { capture(); void windowState.flush(); });
+  let closingWindow = false;
+  let savedBeforeClose = false;
+  window.on("close", event => {
+    capture();
+    void windowState.flush();
+    if (savedBeforeClose || exiting || shuttingDown || !canFlushDrafts(window)) return;
+    event.preventDefault();
+    if (closingWindow) return;
+    closingWindow = true;
+    void saveOpenDrafts(window).then(() => {
+      if (window.isDestroyed() || exiting) return;
+      savedBeforeClose = true;
+      try { window.close(); }
+      finally { savedBeforeClose = false; }
+    }).catch(error => {
+      if (!window.isDestroyed() && !exiting && !shuttingDown) dialog.showErrorBox("Pideck could not close the window", error.message);
+    }).finally(() => { closingWindow = false; });
+  });
   window.once("closed", () => {
+    draftFlush.cancel(windowOwner);
     retire();
     if (mainWindow === window) {
       mainWindow = undefined;
@@ -431,7 +469,16 @@ async function initialize() {
     const requestOwner = owner;
     if (!window || window.isDestroyed() || !ownsFrame(event, window)) throw new Error("Unauthorized window.");
     if (!isCommand(command)) throw new Error("Invalid workspace request.");
-    if (exiting || preparingUpdate) throw new Error("Pideck is preparing to restart. Your draft stays saved.");
+    if (command === "desktop:drafts-flushed") {
+      if (!validPayload(command, payload)) throw new Error("Invalid draft save acknowledgement.");
+      draftFlush.acknowledge(requestOwner, payload);
+      return;
+    }
+    const savingDrafts = draftFlush.waitingFor(requestOwner);
+    if ((exiting || preparingUpdate || savingDrafts)
+      && !(savingDrafts && (command === "draft:write" || command === "draft:images-write"))) {
+      throw new Error("Pideck is preparing to close.");
+    }
 
     if (command === "host:recover") {
       if (!validPayload(command, payload)) throw new Error("Invalid workspace recovery request.");
@@ -554,7 +601,7 @@ async function initialize() {
     confirm: () => confirmInterruption("update"),
     async flush() {
       if (mainWindow && !mainWindow.isDestroyed()) windowState.capture(mainWindow);
-      await Promise.all([windowState.flush(), appearance.flush()]);
+      await Promise.all([saveOpenDrafts(), windowState.flush(), appearance.flush()]);
     },
     closeHost: () => client.close(),
     async recover() {
@@ -592,6 +639,7 @@ async function initialize() {
   });
   powerMonitor.on("shutdown", () => {
     shuttingDown = true;
+    draftFlush.cancel(owner);
     app.quit();
   });
   openWindow();
@@ -605,7 +653,23 @@ async function initialize() {
   void drainFolders();
 }
 
-if (!app.requestSingleInstanceLock()) app.quit();
+if (terminalMode) {
+  const profile = args[1]?.startsWith(terminalAppProfile) ? args[1].slice(terminalAppProfile.length) : "";
+  if (!isAbsolute(profile) || args[2] !== "--") app.exit(1);
+  else {
+    const entry = new URL("../tui/index.js", import.meta.url);
+    void app.whenReady().then(() => import(entry.href)).then(({ openTerminalCredentials, runTerminal }) =>
+      runTerminal(args.slice(3), {
+        dataDir: profile,
+        appVersion: app.getVersion(),
+        openCredentials: () => openTerminalCredentials(new CredentialVault(profile, safeStorage)),
+      })
+    ).then(() => app.exit(Number(process.exitCode) || 0), error => {
+      process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
+      app.exit(1);
+    });
+  }
+} else if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.once("ready", (_event, launchInfo) => { notificationLaunch = activityNotificationLaunchId(launchInfo); });
   app.on("open-file", (event, path) => { event.preventDefault(); queueFolders([path]); });

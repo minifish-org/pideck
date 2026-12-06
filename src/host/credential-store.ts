@@ -9,6 +9,7 @@ export class PersistentCredentials implements CredentialStore {
   private readonly passiveReads = new AsyncLocalStorage<true>();
   private unlocking?: Promise<void>;
   private afterUnlock?: () => Promise<unknown>;
+  private closed = false;
 
   constructor(
     initial: Record<string, Credential>,
@@ -48,12 +49,20 @@ export class PersistentCredentials implements CredentialStore {
 
   async unlock(): Promise<void> {
     if (!this.readSaved) return;
+    if (!this.unlocking && this.closed) throw new Error("The provider credential store has closed.");
     this.unlocking ??= this.readSaved().then(async values => {
       for (const [provider, credential] of Object.entries(values)) this.values.set(provider, credential);
       if (this.afterUnlock) await this.passive(this.afterUnlock);
       this.readSaved = undefined;
     }).finally(() => { this.unlocking = undefined; });
     await this.unlocking;
+  }
+
+  async close(): Promise<void> {
+    this.closed = true;
+    // A provider may already have rotated its refresh token when the request
+    // is cancelled. Keep the workspace lease until its pending write settles.
+    await Promise.allSettled([this.unlocking, ...this.pending.values()]);
   }
 
   modify(
@@ -81,6 +90,7 @@ export class PersistentCredentials implements CredentialStore {
   }
 
   private serial<T>(provider: string, options: AuthOperationOptions | undefined, operation: () => Promise<T>) {
+    if (this.closed) return Promise.reject(new Error("The provider credential store has closed."));
     const previous = this.pending.get(provider) ?? Promise.resolve();
     const result = previous.then(async () => {
       options?.signal?.throwIfAborted();

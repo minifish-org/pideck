@@ -2,6 +2,15 @@ import type { ChatBlock, ChatMessage, ChatView, ModelOption, ModelRef, Pideck, S
 
 type ToolBlock = Extract<ChatBlock, { type: 'tool' }>;
 
+export type RunTiming = { startedAt: number; endedAt?: number };
+
+export function formatRunDuration({ startedAt, endedAt }: RunTiming, now = Date.now()) {
+  const seconds = Math.max(0, Math.floor(((endedAt ?? now) - startedAt) / 1_000));
+  const hours = Math.floor(seconds / 3_600);
+  const minutes = String(Math.floor(seconds % 3_600 / 60)).padStart(2, '0');
+  return `${hours ? `${hours}:` : ''}${minutes}:${String(seconds % 60).padStart(2, '0')}`;
+}
+
 const toolPhases: Record<string, string> = {
   read: 'Reading file…', write: 'Writing file…', edit: 'Editing file…', bash: 'Running command…',
 };
@@ -47,6 +56,10 @@ export function defaultThinking(supported: readonly Thinking[], preferred?: Thin
 
 export function conversationBusy(view?: ChatView | null) {
   return view?.status === "running" || view?.status === "cancelling";
+}
+
+export function conversationHasContent(view?: ChatView | null) {
+  return Boolean(view?.messages.length || view?.hasEarlier || view?.gaps?.length);
 }
 
 export function submitMessage(api: Pideck, input: StartChat, selection: undefined, busy: boolean): Promise<Session>;

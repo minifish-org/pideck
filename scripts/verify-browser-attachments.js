@@ -126,7 +126,6 @@ async page => {
   const ordinaryText = 'Keep this ordinary draft and its own screenshot.';
   await prompt.fill(ordinaryText);
   await attach(sources[2], 'ordinary.png');
-  const ordinaryKey = `pideck.draft.v1/${projectId}/${sessionId}`;
   await textRow.getByRole('button', { name: 'Edit message', exact: true }).click();
   await expectEditor(original, sources.slice(0, 2));
   const thumbnail = queuedImages.getByRole('button', { name: 'Preview attached image 1', exact: true });
@@ -170,8 +169,12 @@ async page => {
   await page.goto('about:blank');
   await page.goto(url);
   await expectEditor(revised, sources.slice(0, 2));
-  const saved = await page.evaluate(key => localStorage.getItem(key), ordinaryKey);
-  if (sources.some(source => saved.includes(source.split(',')[1]))) throw new Error('Queue previews embedded image data in persisted browser drafts.');
+  const saved = await page.evaluate(async ({ projectId, sessionId }) =>
+    (await window.pideck.invoke('draft:list')).find(item => item.projectId === projectId && item.draftId === sessionId)?.draft,
+    { projectId, sessionId });
+  if (!saved?.attachmentsKey || sources.some(source => JSON.stringify(saved).includes(source.split(',')[1]))) {
+    throw new Error('The persisted draft did not keep a reference-only attachment.');
+  }
   await page.evaluate(() => sessionStorage.setItem('attachment-reject-save', '1'));
   await save.click();
   await page.getByRole('alert').getByText('The fixture rejected the queue edit.', { exact: true }).waitFor();

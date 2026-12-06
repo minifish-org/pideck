@@ -70,6 +70,16 @@ export type ChatImageRef = { entryId: number; messageIndex: number; contentIndex
 export type ChatImage = { mimeType: string; data: string; ref?: ChatImageRef };
 export type DraftImage = ImageInput & { name: string };
 export type DraftImageRef = { projectId: string; draftId: string; key: string };
+export type StoredQueueEdit = {
+  id: number; token: string; text: string; original: string; hasImages: boolean; loading?: true;
+};
+export type StoredDraft = {
+  text: string; model?: string; thinking?: Thinking; pendingRequestId?: string;
+  attachmentsKey?: string; queueEdit?: StoredQueueEdit;
+};
+export type StoredDraftScope = { projectId: string; draftId: string };
+export type StoredDraftItem = StoredDraftScope & { draft: StoredDraft };
+export type DraftImportSource = "desktop" | "terminal";
 export type SendChat = Selection & {
   text: string;
   model: ModelRef;
@@ -158,6 +168,7 @@ export type Commands = {
   "host:recover": [undefined, void];
   "desktop:ready": [undefined, DesktopNavigation | null];
   "desktop:context": [DesktopContext, void];
+  "desktop:drafts-flushed": [{ requestId: string; saved: boolean }, void];
   "appearance:get": [undefined, AppearanceState];
   "clipboard:write": [{ text: string }, void];
   "link:open-external": [{ url: string }, void];
@@ -174,6 +185,9 @@ export type Commands = {
   "session:remove": [Selection, RemovalResult | RemovalBlocked | null];
   "draft:images-read": [DraftImageRef, DraftImage[]];
   "draft:images-write": [DraftImageRef & { images: DraftImage[] }, void];
+  "draft:list": [undefined, StoredDraftItem[]];
+  "draft:write": [StoredDraftScope & { draft: StoredDraft | null }, void];
+  "draft:import": [{ source: DraftImportSource; items: StoredDraftItem[] }, void];
   "model:list": [{ useSaved: true } | undefined, ModelCatalog];
   "model:providers": [undefined, ModelProvider[]];
   "model:login": [{ provider: string; method: AuthMethod; flowId: string }, void];
@@ -230,6 +244,7 @@ export type MenuState = {
 };
 export type HostEvent =
   | { type: "desktop:navigate"; navigation: DesktopNavigation }
+  | { type: "desktop:flush-drafts"; requestId: string }
   | { type: "host:resume" }
   | { type: "appearance:changed"; appearance: AppearanceState }
   | { type: "session:activity"; subscriptionId: string; items: SessionActivity[] }

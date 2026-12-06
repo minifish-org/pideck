@@ -69,7 +69,8 @@ async page => {
     // Sending consumed the first draft. This is a genuinely new composer, so
     // Low must come from the project preference, not a retained draft choice.
     await newSession.click();
-    if (await page.evaluate(projectId => localStorage.getItem(`pideck.draft.v1/${projectId}/draft`), projectId) !== null) {
+    if (await page.evaluate(async projectId => (await window.pideck.invoke('draft:list'))
+      .some(item => item.projectId === projectId && item.draftId === 'draft'), projectId)) {
       throw new Error('The first message left a draft behind and would mask project inheritance.');
     }
     await expectThinking('Low');

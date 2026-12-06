@@ -182,6 +182,7 @@ export class Runtime {
     private readonly onStorageFailure?: () => void,
     private readonly lifetimeId: string = processLifetime,
     private readonly automation?: Automation,
+    private readonly terminal = false,
   ) {}
 
   static async open(
@@ -240,7 +241,9 @@ export class Runtime {
         // Read-only opens neither recover nor dispatch tasks. If this client
         // cannot resume them, leave their durable task records for Electron.
         const { harness: viewer } = await openHarness(durablePath, { models, registry, readOnly: true });
-        try { await requireRecoveryCredentials(viewer, models); }
+        try {
+          await requireRecoveryCredentials(viewer, models, savedCredentials ? () => savedCredentials.unlock() : undefined);
+        }
         finally { await viewer.close(context); }
       }
       const { storage, harness } = await openHarness(durablePath, {
@@ -257,7 +260,7 @@ export class Runtime {
         },
       });
       const runtime = new Runtime(metadata, workspaceLease, harness, models, outputRoot, imageProcessor,
-        savedCredentials, onStorageFailure, lifetimeId, automation);
+        savedCredentials, onStorageFailure, lifetimeId, automation, options.terminal);
       for (const windowId of closedWindows) runtime.closedEditOwners.add(windowId);
       try {
         await runtime.recoverSessionStarts();
@@ -278,7 +281,10 @@ export class Runtime {
       }
       return runtime;
     } catch (error) {
-      try { openedMetadata?.close(); }
+      try {
+        if (options.terminal && credentials instanceof PersistentCredentials) await credentials.close();
+        openedMetadata?.close();
+      }
       finally { workspaceLease.close(); }
       throw workspaceOpenError(error);
     }
@@ -323,6 +329,15 @@ export class Runtime {
   writeDraftImages(input: Commands['draft:images-write'][0]) {
     this.assertWritable();
     this.metadata.writeDraftImages(input);
+  }
+  listDrafts() { return this.metadata.listDrafts(); }
+  writeDraft(input: Commands["draft:write"][0]) {
+    if (this.closing) throw new Error("The workspace is closing.");
+    this.metadata.writeDraft(input);
+  }
+  importDrafts({ source, items }: Commands["draft:import"][0]) {
+    this.assertWritable();
+    this.metadata.importDrafts(source, items);
   }
   deviceId() { return this.metadata.deviceId(); }
 
@@ -975,8 +990,11 @@ export class Runtime {
         try { await this.harness.close(context); }
         finally { await this.automation?.closeAll(); }
       }
-    }).finally(() => {
-      try { this.metadata.close(); }
+    }).finally(async () => {
+      try {
+        if (this.terminal) await this.savedCredentials?.close();
+        this.metadata.close();
+      }
       finally { this.workspaceLease.close(); }
     });
     return this.closing;

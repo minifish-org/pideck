@@ -1,16 +1,21 @@
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
+import { InMemoryCredentialStore, type CredentialStore } from "@earendil-works/pi-ai";
 import type { Models } from "@earendil-works/pi-ai/models";
 import { AuthFlows } from "../host/auth-flows.js";
 import type { ChatWatch } from "../host/chat-watch.js";
 import { Runtime } from "../host/runtime.js";
-import type { Command, Commands, HostEvent, Pideck, Project, Selection } from "../shared/api.js";
+import { listChanges, readPatch, watchChanges } from "../host/review.js";
+import { readMessageFile, resolveMessageFile } from "../host/message-links.js";
+import type { Command, Commands, HostEvent, Pideck, Project, RemovalResult, Selection } from "../shared/api.js";
+import type { RemovalPreview } from "../shared/transport.js";
 
-type Options = { dataDir?: string; appVersion?: string; models?: Models };
+type Options = { dataDir?: string; appVersion?: string; models?: Models; openCredentials?: () => Promise<CredentialStore> };
 type Request = { [C in Command]: { command: C; payload: Commands[C][0] } }[Command];
 export type TerminalWorkspace = Pideck & {
   addProject(directory: string): Promise<Project>;
+  planProjectRemoval(projectId: string): Promise<RemovalPreview>;
+  removeProject(projectId: string, scope: string): Promise<RemovalResult>;
   close(): Promise<void>;
 };
 
@@ -27,30 +32,31 @@ export function defaultTerminalWorkspaceDirectory(): string {
 const owner = 1;
 
 export async function createTerminalWorkspace({
-  dataDir = defaultTerminalWorkspaceDirectory(), appVersion, models,
+  dataDir = defaultTerminalWorkspaceDirectory(), appVersion, models, openCredentials,
 }: Options = {}): Promise<TerminalWorkspace> {
   const listeners = new Set<(event: HostEvent) => void>();
   const watches = new Map<string, Selection & { watch?: ChatWatch }>();
-  const previews = new Map<string, AbortController>();
+  const previews = new Map<string, { projectId: string; controller: AbortController; read: Promise<unknown> }>();
+  let reviewWatch: { projectId: string; subscriptionId: string; controller: AbortController } | undefined;
   let activityWatch: { id: string; dispose: () => void } | undefined;
   let closing: Promise<void> | undefined;
   let disconnected: Error | undefined;
   let recovering: Promise<void> | undefined;
-  const credentials = new InMemoryCredentialStore();
 
   function emit(event: HostEvent) {
     if (!closing) for (const listener of listeners) listener(event);
   }
 
-  function open() {
-    return Runtime.open(dataDir, {}, models, credentials, () => {
+  async function open() {
+    const credentials = await openCredentials?.() ?? new InMemoryCredentialStore();
+    const runtime = await Runtime.open(dataDir, {}, models, credentials, () => {
       disconnected = new Error("The workspace storage disconnected. Reconnect to reopen it.");
       emit({ type: "host:disconnected", message: disconnected.message });
     }, undefined, [], undefined, appVersion, { terminal: true });
+    return { runtime, auth: new AuthFlows(runtime.models, credentials, (_owner, event) => emit(event)) };
   }
 
-  let runtime = await open();
-  let auth = new AuthFlows(runtime.models, credentials, (_owner, event) => emit(event));
+  let { runtime, auth } = await open();
 
   function unwatch(id: string) {
     const entry = watches.get(id);
@@ -62,8 +68,33 @@ export async function createTerminalWorkspace({
     for (const id of watches.keys()) unwatch(id);
     activityWatch?.dispose();
     activityWatch = undefined;
-    for (const preview of previews.values()) preview.abort();
+    for (const preview of previews.values()) preview.controller.abort();
     previews.clear();
+    stopReviewWatch();
+  }
+
+  function stopReviewWatch() {
+    reviewWatch?.controller.abort();
+    reviewWatch = undefined;
+  }
+
+  async function watchReview({ projectId, subscriptionId }: Commands["review:watch"][0]) {
+    const { directory } = runtime.requireProject(projectId);
+    stopReviewWatch();
+    const watch = reviewWatch = { projectId, subscriptionId, controller: new AbortController() };
+    try {
+      await watchChanges(directory, watch.controller.signal, () => {
+        emit({ type: "review:changed", projectId, subscriptionId });
+      }, () => {
+        if (reviewWatch !== watch) return;
+        stopReviewWatch();
+        emit({ type: "review:watch-error", projectId, subscriptionId });
+      });
+    } catch {
+      if (reviewWatch !== watch) return;
+      stopReviewWatch();
+      throw new Error("Automatic updates are unavailable.");
+    }
   }
 
   async function recover() {
@@ -71,8 +102,7 @@ export async function createTerminalWorkspace({
     recovering ??= (async () => {
       disposeObservers();
       await runtime.close().catch(() => {});
-      runtime = await open();
-      auth = new AuthFlows(runtime.models, credentials, (_owner, event) => emit(event));
+      ({ runtime, auth } = await open());
       disconnected = undefined;
       emit({ type: "host:restart" });
     })().finally(() => { recovering = undefined; });
@@ -108,15 +138,40 @@ export async function createTerminalWorkspace({
     }
   }
 
-  async function readReplyImage(payload: Commands["chat:reply-image"][0]) {
-    const key = imageKey(payload);
-    if (previews.has(key)) throw new Error("This image preview is already opening.");
+  async function readPreview<T>(projectId: string, key: string, load: (signal: AbortSignal) => Promise<T>) {
+    if (previews.has(key)) throw new Error("This preview is already opening.");
     const controller = new AbortController();
-    previews.set(key, controller);
+    const read = load(controller.signal);
+    const preview = { projectId, controller, read };
+    previews.set(key, preview);
     try {
-      return await runtime.readReplyImage(payload, controller.signal);
+      return await read;
     } finally {
-      if (previews.get(key) === controller) previews.delete(key);
+      if (previews.get(key) === preview) previews.delete(key);
+    }
+  }
+
+  async function removeProject(projectId: string, scope: string) {
+    requireOpen();
+    const detached = new Set<string>();
+    let removed: RemovalResult | undefined;
+    try {
+      removed = await runtime.remove({ projectId }, scope, async () => {
+        if (reviewWatch?.projectId === projectId) stopReviewWatch();
+        const jobs = [...previews.values()].filter(preview => preview.projectId === projectId);
+        for (const job of jobs) job.controller.abort();
+        await Promise.allSettled(jobs.map(job => job.read));
+        for (const [subscriptionId, watch] of watches) {
+          if (watch.projectId !== projectId) continue;
+          detached.add(watch.sessionId);
+          unwatch(subscriptionId);
+        }
+      });
+      return removed;
+    } finally {
+      if (!removed && !disconnected) {
+        for (const sessionId of detached) emit({ type: "chat:reset", projectId, sessionId });
+      }
     }
   }
 
@@ -129,8 +184,28 @@ export async function createTerminalWorkspace({
       case "project:list": return runtime.listProjects();
       case "session:list": return runtime.listSessions(payload.projectId);
       case "session:usage": return runtime.sessionUsage(payload);
+      case "review:list": return listChanges(runtime.requireProject(payload.projectId).directory);
+      case "review:patch": return readPatch(runtime.requireProject(payload.projectId).directory, payload.path);
+      case "review:resolve-link":
+        return resolveMessageFile(runtime.requireProject(payload.projectId).directory, payload.href);
+      case "review:file":
+        return readPreview(payload.projectId, fileKey(payload),
+          signal => readMessageFile(runtime.requireProject(payload.projectId).directory, payload.path, signal));
+      case "review:file-cancel":
+        runtime.requireProject(payload.projectId);
+        previews.get(fileKey(payload))?.controller.abort();
+        return;
+      case "review:watch": return watchReview(payload);
+      case "review:unwatch":
+        if (reviewWatch?.projectId === payload.projectId && reviewWatch.subscriptionId === payload.subscriptionId) stopReviewWatch();
+        return;
       case "session:create": return runtime.createSession(payload.projectId, payload.title);
       case "session:rename": return runtime.renameSession(payload, payload.title);
+      case "session:remove": {
+        const plan = await runtime.removalPlan(payload);
+        if (plan.blockingBranches.length) return { blockingBranches: plan.blockingBranches };
+        return runtime.remove(payload, plan.scope);
+      }
       case "session:watch-activity": {
         activityWatch?.dispose();
         const id = payload.subscriptionId;
@@ -147,7 +222,10 @@ export async function createTerminalWorkspace({
       case "session:read-activity": return runtime.readSessionActivity(payload, payload.taskId);
       case "draft:images-read": return runtime.readDraftImages(payload);
       case "draft:images-write": return runtime.writeDraftImages(payload);
-      case "model:list": return runtime.modelCatalog();
+      case "draft:list": return runtime.listDrafts();
+      case "draft:write": return runtime.writeDraft(payload);
+      case "draft:import": return runtime.importDrafts(payload);
+      case "model:list": return runtime.modelCatalog(payload?.useSaved);
       case "model:providers": return auth.providers();
       case "model:refresh": return auth.refresh(payload.provider);
       case "chat:watch": return watch(payload);
@@ -171,9 +249,10 @@ export async function createTerminalWorkspace({
       case "chat:queue-edit-finish": return runtime.finishQueueEdit(payload, owner);
       case "chat:queue-update": return runtime.updateQueuedInput(payload);
       case "chat:image": return runtime.readChatImage(payload);
-      case "chat:reply-image": return readReplyImage(payload);
+      case "chat:reply-image":
+        return readPreview(payload.projectId, imageKey(payload), signal => runtime.readReplyImage(payload, signal));
       case "chat:reply-image-cancel":
-        previews.get(imageKey(payload))?.abort();
+        previews.get(imageKey(payload))?.controller.abort();
         return;
       default:
         throw new Error(`This action is unavailable in the terminal: ${command}.`);
@@ -193,6 +272,12 @@ export async function createTerminalWorkspace({
       requireOpen();
       return runtime.addProject(directory);
     },
+    async planProjectRemoval(projectId) {
+      requireOpen();
+      const { scope, name, directory, sessionCount, blockingBranches } = await runtime.removalPlan({ projectId });
+      return { scope, name, directory, sessionCount, blockingBranches };
+    },
+    removeProject,
     close() {
       closing ??= Promise.resolve().then(async () => {
         await recovering?.catch(() => {});
@@ -208,4 +293,8 @@ export async function createTerminalWorkspace({
 
 function imageKey({ projectId, sessionId, requestId }: Selection & { requestId: string }): string {
   return JSON.stringify([projectId, sessionId, requestId]);
+}
+
+function fileKey({ projectId, requestId }: Commands["review:file-cancel"][0]): string {
+  return JSON.stringify([projectId, requestId]);
 }

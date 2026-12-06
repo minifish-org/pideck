@@ -70,6 +70,23 @@ function modelInput(value: Record<string, unknown>): boolean {
     && thinking.has(value.thinking as Thinking);
 }
 
+function draftScope(value: Record<string, unknown>): boolean {
+  return project(value) && (value.draftId === "draft" || match(value.draftId, id));
+}
+
+function storedDraft(value: unknown): boolean {
+  if (!object(value) || typeof value.text !== "string" || value.text.length > 5_000_000
+    || value.model !== undefined && !string(value.model, 320)
+    || value.thinking !== undefined && !thinking.has(value.thinking as Thinking)
+    || value.pendingRequestId !== undefined && !match(value.pendingRequestId, id)
+    || value.attachmentsKey !== undefined && !match(value.attachmentsKey, id)) return false;
+  const edit = value.queueEdit;
+  return edit === undefined || object(edit) && entry(edit.id) && match(edit.token, id)
+    && typeof edit.text === "string" && edit.text.length <= 200_000
+    && typeof edit.original === "string" && edit.original.length <= 200_000
+    && typeof edit.hasImages === "boolean" && (edit.loading === undefined || edit.loading === true);
+}
+
 function chatInput(value: Record<string, unknown>): boolean {
   return string(value.text, 200_000) && modelInput(value) && images(value.images)
     && Boolean(value.text.trim() || (Array.isArray(value.images) && value.images.length));
@@ -81,6 +98,7 @@ const validators = {
   "desktop:context": (value) => object(value) && typeof value.viewing === "boolean"
     && (value.projectId === undefined ? value.sessionId === undefined
       : project(value) && (value.sessionId === undefined || match(value.sessionId, id))),
+  "desktop:drafts-flushed": (value) => object(value) && match(value.requestId, id) && typeof value.saved === "boolean",
   "appearance:get": empty,
   "clipboard:write": (value) => object(value) && string(value.text, 2_000_000),
   "link:open-external": (value) => object(value) && typeof value.url === "string" && Boolean(externalMessageUrl(value.url)),
@@ -102,6 +120,10 @@ const validators = {
   "draft:images-write": (value) => object(value) && project(value) && match(value.key, id)
     && (value.draftId === 'draft' || match(value.draftId, id)) && Array.isArray(value.images) && images(value.images)
     && value.images.every(image => object(image) && string(image.name, 1024)),
+  "draft:list": empty,
+  "draft:write": (value) => object(value) && draftScope(value) && (value.draft === null || storedDraft(value.draft)),
+  "draft:import": (value) => object(value) && value.source === "desktop" && Array.isArray(value.items)
+    && value.items.every(item => object(item) && draftScope(item) && storedDraft(item.draft)),
   "model:list": (value) => value === undefined || (object(value) && value.useSaved === true),
   "model:providers": empty,
   "model:login": (value) => object(value) && flow(value) && match(value.provider, provider)

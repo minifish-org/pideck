@@ -1,6 +1,9 @@
 import { build } from "esbuild";
+import { rm, writeFile } from "node:fs/promises";
 import { prepareLicenses } from "./licenses.mjs";
 
+const terminalMarker = "dist/tui/terminal-cli-v1";
+await rm(terminalMarker, { force: true });
 const builds = [
   build({
     entryPoints: { "main/index": "src/main/index.ts", "host/worker": "src/host/worker.ts" },
@@ -32,10 +35,9 @@ const builds = [
   }),
 ];
 
-if (Number(process.versions.node.split(".")[0]) >= 24) {
-  let installed = true;
-  try { import.meta.resolve("tui"); } catch { installed = false; }
-  if (installed) builds.push(build({
+const supportsTerminal = Number(process.versions.node.split(".")[0]) >= 24;
+if (supportsTerminal) {
+  builds.push(build({
     entryPoints: ["src/tui/index.ts"],
     outfile: "dist/tui/index.js",
     platform: "node",
@@ -48,5 +50,6 @@ if (Number(process.versions.node.split(".")[0]) >= 24) {
 }
 
 await Promise.all(builds);
+if (supportsTerminal) await writeFile(terminalMarker, "Pideck terminal entry 1\n");
 
 await prepareLicenses();

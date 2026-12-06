@@ -806,12 +806,10 @@ async page => {
     if (action === "save") {
       const lostAcknowledgement = "The fixture lost the queue edit acknowledgement.";
       await page.getByRole("alert").getByText(lostAcknowledgement, { exact: true }).waitFor();
-      const pending = await page.waitForFunction(({ id, draft }) => {
-        for (const [key, value] of Object.entries(localStorage)) {
-          if (!key.startsWith("pideck.draft.v1/")) continue;
-          const saved = JSON.parse(value);
+      const pending = await page.waitForFunction(async ({ id, draft }) => {
+        for (const { projectId, draftId, draft: saved } of await window.pideck.invoke("draft:list")) {
           if (saved.queueEdit?.id === Number(id) && saved.queueEdit.loading && saved.text === draft) {
-            return { key, token: saved.queueEdit.token };
+            return { projectId, draftId, token: saved.queueEdit.token };
           }
         }
       }, { id: targetId, draft: secondaryDraft }).then(handle => handle.jsonValue());
@@ -830,7 +828,8 @@ async page => {
       }
       await page.getByRole("button", { name: "Retry queue edit", exact: true }).click();
       await waitForQueueEditor();
-      const resumed = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), pending.key);
+      const resumed = await page.evaluate(async ({ projectId, draftId }) =>
+        (await window.pideck.invoke("draft:list")).find(item => item.projectId === projectId && item.draftId === draftId)?.draft, pending);
       if (await queueEdit.inputValue() !== target || resumed.queueEdit?.token !== pending.token
         || resumed.queueEdit.loading || await page.getByText(lostAcknowledgement, { exact: true }).count()) {
         throw new Error("Retrying a lost edit acknowledgement did not reclaim its token and original text.");
@@ -847,18 +846,17 @@ async page => {
       throw new Error("Finishing the current work consumed an edited queue item or let its follow-up pass it.");
     }
     if (action === "save") {
-      const persisted = await page.waitForFunction(({ id, text, draft }) => {
-        for (const [key, value] of Object.entries(localStorage)) {
-          if (!key.startsWith("pideck.draft.v1/")) continue;
-          const saved = JSON.parse(value);
+      const persisted = await page.waitForFunction(async ({ id, text, draft }) => {
+        for (const { projectId, draftId, draft: saved } of await window.pideck.invoke("draft:list")) {
           if (saved.queueEdit?.id === Number(id) && saved.queueEdit.text === text && saved.text === draft) {
-            return { key, token: saved.queueEdit.token };
+            return { projectId, draftId, token: saved.queueEdit.token };
           }
         }
       }, { id: targetId, text: editedText, draft: secondaryDraft }).then(handle => handle.jsonValue());
       async function expectResumedEdit(reason) {
         await waitForQueueEditor();
-        const stored = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), persisted.key);
+        const stored = await page.evaluate(async ({ projectId, draftId }) =>
+          (await window.pideck.invoke("draft:list")).find(item => item.projectId === projectId && item.draftId === draftId)?.draft, persisted);
         if (await queueEdit.inputValue() !== editedText || stored.queueEdit?.token !== persisted.token
           || stored.text !== secondaryDraft || await secondaryQueue.getByRole("listitem").count() !== 2
           || await secondaryQueue.locator(`[data-queue-id="${targetId}"]`).count() !== 1
@@ -991,9 +989,9 @@ async page => {
   await page.screenshot({ path: "output/playwright/pideck-ui-light-queue-edit.png" });
   await appearance("dark");
   await queueEdit.fill("An edit retained while switching sessions.");
-  await page.waitForFunction(() => Object.entries(localStorage).some(([key, value]) => key.startsWith("pideck.draft.v1/")
-    && JSON.parse(value).queueEdit?.text === "An edit retained while switching sessions."
-    && JSON.parse(value).text === "Keep this ordinary unsent draft."));
+  await page.waitForFunction(async () => (await window.pideck.invoke("draft:list")).some(({ draft }) =>
+    draft.queueEdit?.text === "An edit retained while switching sessions."
+    && draft.text === "Keep this ordinary unsent draft."));
   await page.setViewportSize(queueViewport);
   await draftSession.click();
   await prompt.waitFor();
@@ -1991,11 +1989,11 @@ async page => {
   await removeProject();
   await workspace.getByRole("heading", { name: "Open a project folder" }).waitFor();
   await page.getByRole("region", { name: "Project terminal" }).waitFor({ state: "detached" });
-  await page.waitForFunction(() => {
+  await page.waitForFunction(async () => {
     const preferences = JSON.parse(localStorage.getItem("pideck.workspace.v1") ?? "{}");
     return !preferences.projectId && Object.keys(preferences.sessions ?? {}).length === 0
       && Object.keys(preferences.reading ?? {}).length === 0 && Object.keys(preferences.reviewPaths ?? {}).length === 0
-      && !Object.keys(localStorage).some(key => key.startsWith("pideck.draft.v1/"));
+      && (await window.pideck.invoke("draft:list")).length === 0;
   });
   await page.evaluate((previous) => localStorage.setItem("pideck.workspace.v1", previous), previousPreferences);
   await page.reload();

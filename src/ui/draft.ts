@@ -1,8 +1,8 @@
-import type { DraftImage, Thinking } from '../shared/api';
+import type { DraftImage, StoredQueueEdit, Thinking } from '../shared/api';
 
 export type Attachment = DraftImage;
 export type SendAttempt = { text: string; attachments: Attachment[]; requestId: string };
-export type QueuedDraftEdit = { id: number; token: string; text: string; original: string; hasImages: boolean; loading?: true };
+export type QueuedDraftEdit = StoredQueueEdit;
 
 export type Draft = {
   text: string;
@@ -22,8 +22,15 @@ export type Draft = {
 export const emptyDraft: Draft = { text: '', attachments: [] };
 export const newSessionDraft = 'draft';
 export const maxDraftLength = 200000;
+export const maxDraftImages = 4;
+export const maxDraftImageEncoding = 12_000_000;
+export const draftImageLimitMessage = 'Attach up to four images with a combined size of 9 MB.';
 
 export type Drafts = Record<string, Record<string, Draft>>;
+
+export function draftTextLimit(current: string) {
+  return Math.max(maxDraftLength, current.length);
+}
 
 // An interrupted edit can leave unsaved text that belongs in the ordinary draft.
 export function retainQueueEditText(draft: Draft): Draft {

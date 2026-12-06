@@ -1,7 +1,7 @@
 import type { ChatView, Commands, ModelOption, Pideck, QueueUpdate, Selection, Session, StartChat, Thinking } from '../shared/api';
 import { conversationBusy, defaultThinking, modelKey, resolveModel, runPhase, selectedModelKey, stopConversation, submitMessage } from './chat';
 import { readableError } from './conversation';
-import { completeAttempt, draftRequestId } from './draft';
+import { completeAttempt, draftRequestId, draftTextLimit } from './draft';
 import type { Draft, QueuedDraftEdit, SendAttempt } from './draft';
 
 type DraftUpdate = (change: (current: Draft) => Draft) => void;
@@ -39,6 +39,11 @@ export function composerState({
   const model = resolveModel(models, desiredModel);
   const awaitingSavedModel = Boolean(savedConnectionsPending && !model?.configured);
   const canAttach = Boolean(model?.configured || awaitingSavedModel) && (model?.supportsImages ?? awaitingSavedModel);
+  const canChooseModel = !busy && !agentCompacting && !continuing && !queueEdit;
+  const canCancelTool = Boolean(selection && connected && !stopping && view?.status !== 'cancelling');
+  const canManageQueue = canCancelTool && !continuing;
+  const queueEditReady = Boolean(queueEdit && queueReady === queueEdit.token);
+  const inputReadOnly = Boolean(queueSaving || queueEdit && !queueEditReady);
   function resolveThinking(option: ModelOption | undefined): Thinking {
     const preferred = busy ? view?.thinking : draft.thinking ?? (option && modelKey(option) === activeKey ? view?.thinking : undefined);
     if (preferred && option?.thinking.includes(preferred)) return preferred;
@@ -48,13 +53,13 @@ export function composerState({
   const canSend = !queueEdit && connected && !agentCompacting && !stopping && !continuing && !draft.sending && !draft.reading
     && view?.status !== 'cancelling' && Boolean(model?.configured || awaitingSavedModel)
     && hasDraft && !draft.imagesUnavailable && (!attachments.length || canAttach);
-  const canSaveQueue = Boolean(selection && queueEdit && connected && !stopping && !continuing && !queueSaving && !draft.sending
-    && view?.status !== 'cancelling' && view?.queued?.some(item => item.id === queueEdit.id)
-    && queueReady === queueEdit.token && (queueEdit.text.trim() || queueEdit.hasImages));
+  const canSaveQueue = Boolean(canManageQueue && queueEdit && queueEditReady && !queueSaving && !draft.sending
+    && view?.queued?.some(item => item.id === queueEdit.id) && (queueEdit.text.trim() || queueEdit.hasImages));
   const queueing = (busy || Boolean(view?.queued?.some(item => item.editing))) && !agentCompacting;
   return {
     busy, agentCompacting, activeKey, desiredModel, model, awaitingSavedModel, canAttach, resolveThinking,
-    thinking: resolveThinking(model), hasDraft, canSend, canSaveQueue, queueing,
+    thinking: resolveThinking(model), hasDraft, canSend, canSaveQueue, canChooseModel, canCancelTool, canManageQueue,
+    queueing, queueEditReady, inputReadOnly,
   };
 }
 
@@ -66,12 +71,16 @@ export function chooseDraftModel(current: Draft, key: string, previousKey?: stri
 }
 
 export function editDraftText(current: Draft, value: string, editId?: number): Draft {
+  const previous = editId === undefined ? current.text : current.queueEdit?.text ?? '';
+  // A merged or recovered draft can exceed the limit for new input. Let the
+  // user shorten it without discarding the remainder of the draft.
+  if (value.length > draftTextLimit(previous)) return current;
   if (editId === undefined) return { ...current, text: value, pendingRequestId: undefined, error: undefined };
   if (current.queueEdit?.id !== editId) return current;
   return { ...current, queueEdit: { ...current.queueEdit, text: value }, error: undefined };
 }
 
-export function orderQueuedMessages(items: NonNullable<ChatView['queued']>) {
+export function orderQueuedMessages(items: readonly NonNullable<ChatView['queued']>[number][]) {
   return items.toSorted((left, right) => Number(right.delivery === 'steer') - Number(left.delivery === 'steer'));
 }
 
@@ -149,7 +158,10 @@ export function acknowledgeDraft(current: Draft, captured: Pick<Draft, 'attempt'
     return current;
   }
   if (attempt) return completeAttempt(current, attempt);
-  return current.pendingRequestId === id ? { ...current, text: '', pendingRequestId: undefined } : current;
+  return current.pendingRequestId === id ? {
+    ...current, text: '', pendingRequestId: undefined, attachments: [],
+    attachmentsKey: undefined, imagesUnavailable: undefined, reading: false,
+  } : current;
 }
 
 export async function sendDraft({
@@ -163,7 +175,7 @@ export async function sendDraft({
   updateDraft: DraftUpdate;
   loadSavedModels?: LoadSavedModels;
   isActive?: () => boolean;
-  onPending?: () => void;
+  onPending?: () => Promise<unknown> | void;
   onSent?: () => void;
   onStarted: (session: Session) => void;
 }) {
@@ -172,8 +184,9 @@ export async function sendDraft({
   const requestId = draftRequestId(draft) ?? crypto.randomUUID();
   const attempt: SendAttempt = { text, attachments, requestId };
   updateDraft(current => ({ ...current, attempt, sending: true, error: undefined }));
-  onPending?.();
   try {
+    const checkpoint = onPending?.();
+    if (checkpoint) await checkpoint;
     const { awaitingSavedModel, desiredModel } = composer;
     const destination = awaitingSavedModel && loadSavedModels
       ? resolveModel(await loadSavedModels(), desiredModel) : composer.model;

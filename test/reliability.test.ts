@@ -70,7 +70,13 @@ test('native fork ancestry and host draft images survive reopen, enforce project
     const grandchild = await runtime.fork({ ...selection, sessionId: child.id }, entryId);
     const image = { name: 'draft.png', mimeType: 'image/png' as const, data: 'aW1hZ2U=' };
     const ref = { projectId: project.id, draftId: grandchild.id, key: id() };
-    runtime.writeDraftImages({ ...ref, images: [image] });
+    const originalDraft = { ...ref, draftId: 'draft' };
+    const carriedDraft = { text: 'Unsent follow-up', attachmentsKey: ref.key };
+    runtime.writeDraftImages({ ...originalDraft, images: [image] });
+    runtime.writeDraft({ projectId: project.id, draftId: 'draft', draft: carriedDraft });
+    runtime.writeDraft({ projectId: project.id, draftId: grandchild.id, draft: carriedDraft });
+    runtime.writeDraft({ projectId: project.id, draftId: 'draft', draft: null });
+    assert.throws(() => runtime.readDraftImages(originalDraft), /unavailable/i);
     assert.throws(() => runtime.readDraftImages({ ...ref, projectId: other.id }), /not found/i);
     assert.throws(() => runtime.writeDraftImages({ ...ref, projectId: other.id, images: [image] }), /not found/i);
     assert.throws(() => runtime.readDraftImages({ ...ref, key: id() }), /unavailable/i);
@@ -81,9 +87,11 @@ test('native fork ancestry and host draft images survive reopen, enforce project
     assert.equal(sessions.find(item => item.id === grandchild.id)?.parentSessionId, child.id);
     assert.equal(sessions.find(item => item.id === grandchild.id)?.forkEntryId, entryId);
     assert.deepEqual(runtime.readDraftImages(ref), [image]);
+    assert.deepEqual(runtime.listDrafts(), [{ projectId: project.id, draftId: grandchild.id, draft: carriedDraft }]);
     const plan = await runtime.removalPlan({ projectId: project.id, sessionId: grandchild.id });
     await runtime.remove({ projectId: project.id, sessionId: grandchild.id }, plan.scope);
     assert.throws(() => runtime.readDraftImages(ref), /not found/i);
+    assert.deepEqual(runtime.listDrafts(), []);
     assert.equal((await runtime.listSessions(project.id)).length, 2);
   } finally {
     await runtime.close();
@@ -99,6 +107,13 @@ test('new attachment and terminal visibility IPC validates scope, images, snapsh
   assert.equal(validPayload('draft:images-write', { ...ref, images: [{ name: 'image', data: 'aW1hZ2U=', mimeType: 'image/png' }] }), true);
   assert.equal(validPayload('draft:images-write', { ...ref, images: [{ name: 'image', data: 'broken', mimeType: 'image/png' }] }), false);
   assert.equal(validPayload('draft:images-write', { ...ref, images: Array(5).fill({ name: 'image', data: 'aW1hZ2U=', mimeType: 'image/png' }) }), false);
+  const item = { projectId: ref.projectId, draftId: ref.draftId, draft: { text: 'Unsaved', attachmentsKey: ref.key } };
+  assert.equal(validPayload('draft:list', undefined), true);
+  assert.equal(validPayload('draft:write', item), true);
+  assert.equal(validPayload('draft:write', { ...item, draft: null }), true);
+  assert.equal(validPayload('draft:write', { ...item, draft: { ...item.draft, queueEdit: { id: -1 } } }), false);
+  assert.equal(validPayload('draft:import', { source: 'desktop', items: [item] }), true);
+  assert.equal(validPayload('draft:import', { source: 'terminal', items: [item] }), false);
   assert.equal(validPayload('terminal:visibility', { projectId: id(), terminalId: id(), visible: false }), true);
   assert.equal(validPayload('terminal:visibility', { projectId: id(), terminalId: id(), visible: 'false' }), false);
 });

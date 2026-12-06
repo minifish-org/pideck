@@ -1,12 +1,18 @@
 import { Fragment, type ReactNode } from 'react';
-import { workspaceRegions, workspaceSidebarSize } from '../ui/WorkspaceLayout';
+import type { UiNode } from '../ui/jsx-runtime';
+import { WorkspaceView, workspaceSidebarSize } from '../ui/WorkspaceView';
 
 export const desktopSidebarWidth = workspaceSidebarSize * 8;
 
-export function DesktopWorkspaceLayout({ navigation, conversation }: {
-  navigation: ReactNode;
+export function DesktopWorkspaceLayout({ navigation, renderNavigation, conversation }: {
+  navigation?: UiNode;
+  renderNavigation: (navigation: UiNode | undefined) => ReactNode;
   conversation: ReactNode;
 }) {
-  return <div className="app-body">{workspaceRegions(navigation, conversation).map(({ region, content }) =>
-    <Fragment key={region}>{content}</Fragment>)}</div>;
+  const shell = WorkspaceView({ navigation });
+  return <div className="app-body">{shell.kind === 'row' && shell.props.children.map(region => {
+    if (region.kind !== 'column') return null;
+    const content = region.props.children[0];
+    return <Fragment key={region.key}>{region.props.variant === 'sidebar' ? renderNavigation(content) : conversation}</Fragment>;
+  })}</div>;
 }

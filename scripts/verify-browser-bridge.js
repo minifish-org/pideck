@@ -46,6 +46,8 @@ async page => {
     state.queueHolds ??= {};
     state.queuedInputs ??= {};
     state.draftImages ??= {};
+    state.drafts ??= {};
+    state.draftImports ??= {};
     state.appearance ??= "dark";
     const systemAppearance = matchMedia("(prefers-color-scheme: dark)");
     let savedConnectionsPending = Boolean(state.savedConnectionsPending);
@@ -213,6 +215,7 @@ async page => {
       state.sessions = state.sessions.filter(({ id }) => !sessionIds.includes(id));
       for (const id of sessionIds) {
         for (const item of state.views[id]?.queued ?? []) delete state.queuedInputs[item.id];
+        delete state.drafts[`${project.id}/${id}`];
         delete state.views[id];
         delete state.queueHolds[id];
         delete state.parents[id];
@@ -257,6 +260,22 @@ async page => {
         if (offline && (command === "project:list" || command === "session:list")) throw new Error("Fixture workspace unavailable.");
         switch (command) {
           case "host:recover": return;
+          case "draft:import":
+            if (!state.draftImports[payload.source]) {
+              for (const item of payload.items) state.drafts[`${item.projectId}/${item.draftId}`] ??= item.draft;
+              state.draftImports[payload.source] = true;
+              persist();
+            }
+            return;
+          case "draft:list":
+            return Object.entries(state.drafts).flatMap(([scope, draft]) => {
+              const [projectId, draftId] = scope.split("/");
+              return draft ? [{ projectId, draftId, draft }] : [];
+            });
+          case "draft:write":
+            state.drafts[`${payload.projectId}/${payload.draftId}`] = payload.draft;
+            persist();
+            return;
           case "draft:images-write":
             state.draftImages[`${payload.projectId}/${payload.draftId}/${payload.key}`] = payload.images;
             persist();
@@ -295,6 +314,7 @@ async page => {
           case "project:remove": {
             if (payload.projectId === secondProject.id && state.secondOpened) {
               state.secondOpened = false;
+              for (const scope of Object.keys(state.drafts)) if (scope.startsWith(`${secondProject.id}/`)) delete state.drafts[scope];
               persist();
               return { sessionIds: [secondSession.id] };
             }
@@ -305,6 +325,7 @@ async page => {
             }
             state.opened = false;
             delete state.projectId;
+            for (const scope of Object.keys(state.drafts)) if (scope.startsWith(`${project.id}/`)) delete state.drafts[scope];
             deleteSessions(state.sessions.map(({ id }) => id));
             return loseRemovalReply();
           }

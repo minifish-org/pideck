@@ -1,6 +1,6 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from 'react';
-import type { DesktopNavigation, MenuAction, Project, Selection, Session, SessionBranch } from '../shared/api';
+import type { DesktopNavigation, MenuAction, Selection, Session, SessionBranch } from '../shared/api';
 import { Chat, EmptyScene } from './Chat';
 import { readableError } from './conversation';
 import { Icon } from './Icons';
@@ -9,15 +9,16 @@ import { SessionSearch } from './SessionSearch';
 import { SessionDetails } from './SessionDetails';
 import { NavigationMenu } from './NavigationMenu';
 import type { NavigationMenuTarget } from './NavigationMenu';
-import { sessionRows } from '../ui/navigation';
+import { WorkspaceNavigation } from '../ui/WorkspaceNavigation';
+import { DesktopNavigation as NavigationRows } from './WorkspaceNavigation';
 import { SettingsDialog } from './Settings';
-import { activityLabels, useSessionActivity } from './session-activity';
+import { useSessionActivity } from './session-activity';
 import { useModalOpen } from './modal-visibility';
 import { WorkspaceDivider } from './WorkspaceDivider';
 import { NavigationDivider } from './NavigationDivider';
 import { DesktopWorkspaceLayout, desktopSidebarWidth } from './WorkspaceLayout';
 import { WorkspacePanelButtons } from './WorkspacePanelButtons';
-import { emptyDraft, newSessionDraft, readDrafts, hydrateDraftImages, readPreferences, retainKeys, saveDrafts, savePreferences, without } from './preferences';
+import { emptyDraft, newSessionDraft, openStoredDrafts, readPreferences, retainKeys, saveDrafts, savePreferences, without } from './preferences';
 import type { Draft, ReadingPosition } from './preferences';
 import { createWorkspace } from '../ui/workspace';
 
@@ -26,7 +27,6 @@ const TerminalPanel = lazy(() => import('./TerminalPanel').then(({ TerminalPanel
 const splitWorkspaceWidth = 780;
 // Switch the project tree to a drawer before its 208px dock would displace chat.
 const compactNavigationQuery = `(max-width: ${splitWorkspaceWidth + desktopSidebarWidth}px)`;
-const activityIcons = { running: 'spinner', finished: 'check', attention: 'alert' } as const;
 
 type Removal = { projectId: string; sessionId?: string };
 type RemovalCheck = { target: Removal; trigger: HTMLButtonElement; error: string };
@@ -49,7 +49,7 @@ function navigateRows(event: ReactKeyboardEvent<HTMLElement>) {
   rows[Math.max(0, Math.min(rows.length - 1, next))]?.focus();
 }
 
-function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDrafts> }) {
+function Desktop({ initialDrafts }: { initialDrafts: Awaited<ReturnType<typeof openStoredDrafts>> }) {
   const api = window.pideck;
   const isMac = api.platform === 'darwin';
   const modifier = isMac ? '⌘' : 'Ctrl+';
@@ -60,7 +60,7 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
     projectsError, sessionErrors, modelsError, modelsReady, project, session, sessions, draftId, draft } = state;
   const { setPreferences, loadSavedModels } = workbench.actions;
   // Persist migrated window-only editors before any passive lease request.
-  const savedDrafts = useRef<typeof drafts>({});
+  const savedDrafts = useRef<typeof drafts>(initialDrafts);
   const { removed } = workbench;
   const [projectExpansion, setProjectExpansion] = useState<Record<string, boolean>>({});
   const [focusedSession, setFocusedSession] = useState<Selection>();
@@ -180,13 +180,16 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
   }, [projects]);
 
   useLayoutEffect(() => savePreferences(preferences), [preferences]);
-  useLayoutEffect(() => {
-    saveDrafts(savedDrafts.current, drafts, (projectId, draftId, cause) => {
+  useLayoutEffect(() => workbench.subscribe(() => {
+    const previous = savedDrafts.current;
+    const { drafts: next } = workbench.getState();
+    if (previous === next) return;
+    savedDrafts.current = next;
+    saveDrafts(previous, next, (projectId, draftId, cause) => {
       workbench.actions.updateDraft(projectId, draftId, draft => draft === emptyDraft || draft.error
         ? draft : { ...draft, error: readableError(cause) });
     });
-    savedDrafts.current = drafts;
-  }, [drafts, workbench]);
+  }), [workbench]);
 
   useLayoutEffect(() => {
     if (focusedSession && focusedSession.projectId === projectId && focusedSession.sessionId === sessionId) {
@@ -389,9 +392,8 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
   const forkSession = useCallback(async (entryId: number) => {
     if (!projectId || !session || (removalInProgress.current?.projectId === projectId
       && (!removalInProgress.current.sessionId || removalInProgress.current.sessionId === session.id))) return;
-    const forked = await api.invoke('chat:fork', { projectId, sessionId: session.id, entryId });
-    if (removed.projects.has(projectId)) return;
-    workbench.actions.recordSession(forked);
+    const forked = await workbench.actions.forkSession({ projectId, sessionId: session.id }, entryId);
+    if (!forked) return;
     if (selectionRef.current.projectId === projectId && selectionRef.current.sessionId === session.id
       && !removed.sessions.has(session.id) && !removed.sessions.has(forked.id)) {
       selectSession(projectId, forked.id);
@@ -413,10 +415,7 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
     }
     if (!title) return;
     try {
-      const updated = await api.invoke('session:rename', { projectId, sessionId, title });
-      if (removed.projects.has(projectId) || removed.sessions.has(sessionId)) return;
-      workbench.actions.recordSession(updated, false);
-      refreshSessions(current => current + 1);
+      if (await workbench.actions.renameSession({ projectId, sessionId }, title)) refreshSessions(current => current + 1);
     } catch (cause) {
       if (selectionRef.current.projectId === projectId && !removed.sessions.has(sessionId)) {
         setError(readableError(cause));
@@ -746,9 +745,34 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
           {panelControls}
         </div>
       </header>
-      <DesktopWorkspaceLayout navigation={<>
+      <DesktopWorkspaceLayout navigation={showNavigation ? WorkspaceNavigation({
+        projects, sessionLists, projectId, sessionId, drafts, activity: sessionActivity, projectsError, sessionErrors,
+        isExpanded,
+        onToggleProject: (id, expanded) => setProjectExpansion(current => ({ ...current, [id]: expanded })),
+        canCreateSession: id => !(removing?.projectId === id && !removing.sessionId),
+        onSelectProject: id => {
+          selectProject(id);
+          revealConversation(id);
+          if (drawerOpen) {
+            closeDrawer();
+            setFocusWorkspace(id);
+          }
+        },
+        onSelectSession: (id, chatId) => {
+          selectProject(id);
+          selectSession(id, chatId);
+          revealConversation(id);
+          if (drawerOpen) {
+            closeDrawer();
+            setFocusedSession({ projectId: id, sessionId: chatId });
+          }
+        },
+        onNewSession: openSessionDraft, onSearch: openSessionSearch, onOpenProject: openProject,
+        canOpenProject: !opening, onRetrySessions: () => refreshSessions(current => current + 1),
+        onRetryProjects: () => refreshWorkspace(current => current + 1),
+      }) : undefined} renderNavigation={tree => <>
         {drawerOpen && <div className="navigation-scrim" aria-hidden="true" onClick={() => closeDrawer(true)} />}
-        {project && showNavigation && (
+        {project && showNavigation && tree && (
           <aside className="navigation" id="workspace-navigation" ref={navigationPanel} aria-label="Workspace navigation"
             onKeyDown={(event) => {
               if (drawerOpen && event.key === 'Escape' && !event.defaultPrevented) {
@@ -756,120 +780,10 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
                 closeDrawer(true);
               }
             }}>
-            <div className="nav-header">
-              <h2 id="nav-projects-label">Projects</h2>
-              <div className="nav-header-actions">
-                <button className="icon-button" id="nav-search-sessions" type="button" aria-label="Search sessions"
-                  title={`Search sessions (${modifier}K)`} onClick={openSessionSearch}><Icon name="search" /></button>
-                <button className="icon-button" id="nav-open-project" type="button" aria-label="Open folder…"
-                  title={`Open folder (${modifier}O)`} disabled={opening} onClick={openProject}><Icon name="plus" /></button>
-              </div>
-            </div>
-            <nav className="nav-scroll" aria-labelledby="nav-projects-label" aria-busy={Boolean(removing)} onKeyDown={navigateRows}>
-              <ul className="nav-tree">
-                {projects?.map((item) => {
-                  const id = item.id;
-                  const active = id === projectId;
-                  const expanded = isExpanded(id);
-                  const branch = sessionLists[id];
-                  const branchId = `nav-sessions-${id}`;
-                  const pending = drafts[id]?.[newSessionDraft];
-                  const unsent = Boolean(pending?.text.trim() || pending?.attachments.length);
-                  const setExpanded = (value: boolean) => setProjectExpansion(current => ({ ...current, [id]: value }));
-                  return <li className="nav-project-node" key={id}>
-                    <div className="nav-item nav-project-row" data-active={active || undefined}>
-                      <button className="icon-button nav-disclosure" type="button"
-                        aria-label={`${expanded ? 'Collapse' : 'Expand'} ${item.name}`} aria-expanded={expanded}
-                        aria-controls={expanded ? branchId : undefined} onClick={() => setExpanded(!expanded)}>
-                        <Icon name="chevron" width={14} height={14} />
-                      </button>
-                      <button className="nav-row" id={`nav-project-${id}`} type="button" title={item.directory}
-                        aria-description={item.directory} aria-current={active && (!expanded || !sessionId) ? 'true' : undefined}
-                        aria-keyshortcuts="ArrowLeft ArrowRight Delete Backspace ContextMenu Shift+F10"
-                        onContextMenu={event => navigationContext(event, { projectId: id }, item.name)}
-                        onKeyDown={(event) => {
-                          if (navigationAction(event, { projectId: id }, item.name)) return;
-                          if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-                          if (event.key !== 'ArrowLeft' && event.key !== 'ArrowRight') return;
-                          event.preventDefault();
-                          if (event.key === 'ArrowRight' && expanded) {
-                            document.getElementById(branchId)?.querySelector<HTMLButtonElement>('.nav-session-row')?.focus();
-                          } else setExpanded(event.key === 'ArrowRight');
-                        }}
-                        onClick={() => {
-                          selectProject(id);
-                          revealConversation(id);
-                          if (drawerOpen) {
-                            closeDrawer();
-                            setFocusWorkspace(id);
-                          }
-                        }}><span>{item.name}</span></button>
-                      <button className="icon-button nav-new-session" type="button"
-                        data-draft={unsent || undefined} aria-label={`${unsent ? 'Resume unsent draft in' : 'New session in'} ${item.name}`}
-                        title={unsent ? 'Resume unsent draft' : 'New session'}
-                        disabled={removing?.projectId === id && !removing.sessionId} onClick={() => openSessionDraft(id)}>
-                        {unsent ? 'Draft' : <Icon name="plus" width={14} height={14} />}
-                      </button>
-                    </div>
-                    {expanded && <ul className="nav-children" id={branchId} aria-label={`${item.name} sessions`}>
-                      {branch && sessionRows(branch, active ? sessionId : undefined, chat => {
-                        selectProject(id);
-                        selectSession(id, chat.id);
-                        revealConversation(id);
-                        if (drawerOpen) {
-                          closeDrawer();
-                          setFocusedSession({ projectId: id, sessionId: chat.id });
-                        }
-                      }).map(({ session: chat, depth, hasChildren, parentId, button }) => {
-                        const indent = Math.min(depth, 8) * 12;
-                        const draft = drafts[id]?.[chat.id];
-                        const hasDraft = Boolean(draft?.text || draft?.attachments.length);
-                        const activity = sessionActivity[chat.id];
-                        const status = activity ? activityLabels[activity.state] : hasDraft ? 'Unsent draft' : undefined;
-                        return <li className="nav-item nav-session-item" key={chat.id} data-parent-session={parentId}
-                          style={{ paddingInlineStart: indent }}>
-                          {depth > 0 && <span className="nav-session-guides" aria-hidden="true" style={{ width: indent }} />}
-                          {renaming?.sessionId === chat.id && renaming.source === 'sidebar'
-                            ? <SessionName title={chat.title} onFinish={finishRename} />
-                            : <button className="nav-row nav-session-row" id={`nav-session-${chat.id}`} type="button"
-                              title={dockedNavigation ? `${chat.title} · Double-click or press F2 to rename` : chat.title}
-                              aria-current={button.selected ? 'true' : undefined} aria-keyshortcuts="F2 ArrowLeft ArrowRight Delete Backspace ContextMenu Shift+F10"
-                              onContextMenu={event => navigationContext(event, { projectId: id, sessionId: chat.id }, chat.title)}
-                              aria-description={[parentId && `Branch of ${branch.find(item => item.id === parentId)?.title}`, status].filter(Boolean).join(' · ') || undefined}
-                              onKeyDown={(event) => {
-                                if (navigationAction(event, { projectId: id, sessionId: chat.id }, chat.title)) return;
-                                if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return;
-                                if (event.key === 'ArrowLeft') {
-                                  event.preventDefault();
-                                  document.getElementById(parentId ? `nav-session-${parentId}` : `nav-project-${id}`)?.focus();
-                                } else if (event.key === 'ArrowRight' && hasChildren) {
-                                  event.preventDefault();
-                                  document.getElementById(`nav-session-${branch.find(item => item.parentSessionId === chat.id)?.id}`)?.focus();
-                                } else if (event.key === 'F2' && !removing) {
-                                  event.preventDefault();
-                                  setRenaming({ projectId: id, sessionId: chat.id, source: 'sidebar' });
-                                }
-                              }}
-                              onDoubleClick={dockedNavigation && !removing
-                                ? () => setRenaming({ projectId: id, sessionId: chat.id, source: 'sidebar' }) : undefined}
-                              onClick={button.onPress}>
-                              <span>{button.label}</span>
-                              {status && <span className="nav-session-status" data-activity={activity?.state} title={status} aria-hidden="true">
-                                <Icon name={activity ? activityIcons[activity.state] : 'edit'} width={14} height={14} />
-                              </span>}
-                            </button>}
-                        </li>;
-                      })}
-                      {sessionErrors[id] ? <li className="nav-empty"><span role="alert">Could not load sessions.</span> <button className="inline-action"
-                        type="button" onClick={() => refreshSessions((current) => current + 1)}>Retry</button></li>
-                        : !branch ? <li className="nav-empty"><span role="status">Loading sessions…</span></li> : null}
-                    </ul>}
-                  </li>;
-                })}
-              </ul>
-              {projectsError && <p className="nav-empty" role="alert">Could not refresh projects. <button className="inline-action"
-                type="button" onClick={() => refreshWorkspace((current) => current + 1)}>Retry</button></p>}
-            </nav>
+            <NavigationRows tree={tree} modifier={modifier} docked={dockedNavigation} removing={Boolean(removing)}
+              renamingId={renaming?.source === 'sidebar' ? renaming.sessionId : undefined}
+              onRename={target => setRenaming({ ...target, source: 'sidebar' })} onFinishRename={finishRename}
+              onContext={navigationContext} onAction={navigationAction} onNavigate={navigateRows} />
             {showProviders && <div className="nav-footer">
               <button className="nav-row" type="button" title={`Model providers (${modifier},)`}
                 onClick={event => setSettings({ trigger: event.currentTarget })}>
@@ -989,12 +903,30 @@ export function App() {
 }
 
 function RestoredDesktop() {
-  const [drafts, setDrafts] = useState<ReturnType<typeof readDrafts>>();
+  const [drafts, setDrafts] = useState<Awaited<ReturnType<typeof openStoredDrafts>>>();
+  const [draftLoadError, setDraftLoadError] = useState<string>();
+  const [draftLoadAttempt, setDraftLoadAttempt] = useState(0);
+  const [recoveringHost, setRecoveringHost] = useState(false);
   useEffect(() => {
     let active = true;
-    void hydrateDraftImages(readDrafts(), window.pideck).then(value => { if (active) setDrafts(value); });
+    void openStoredDrafts(window.pideck).then(value => {
+      if (active) setDrafts(value);
+    }, error => {
+      if (active) setDraftLoadError(readableError(error));
+    });
     return () => { active = false; };
-  }, []);
+  }, [draftLoadAttempt]);
   return drafts ? <Desktop initialDrafts={drafts} />
-    : <div className="app"><div className="workspace-loading" role="status">Restoring workspace…</div></div>;
+    : <div className="app">
+        {draftLoadError ? <EmptyScene icon="folderPlus" title="Couldn’t load projects">
+          <p role="alert">{draftLoadError}</p>
+          <button className="button button--primary" type="button" disabled={recoveringHost} onClick={() => {
+            setRecoveringHost(true);
+            void window.pideck.invoke('host:recover').then(() => {
+              setDraftLoadError(undefined);
+              setDraftLoadAttempt(value => value + 1);
+            }, error => setDraftLoadError(readableError(error))).finally(() => setRecoveringHost(false));
+          }}>Retry loading projects</button>
+        </EmptyScene> : <div className="workspace-loading" role="status">Restoring workspace…</div>}
+      </div>;
 }

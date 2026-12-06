@@ -1,14 +1,48 @@
+import { constants } from "node:fs";
+import { open } from "node:fs/promises";
+import { homedir } from "node:os";
+import { basename, resolve } from "node:path";
 import { decode } from "jpeg-js";
 import { fromMarkdown } from "mdast-util-from-markdown";
 import type { Nodes } from "mdast";
 import { PNG } from "pngjs";
-import type { ChatImage } from "../shared/api";
+import type { ChatImage, DraftImage } from "../shared/api";
 import { localMessageImagePath } from "../shared/message-links";
+import { draftImageLimitMessage } from "../ui/draft";
 
 const previewSide = 320;
 const maxEncodedBytes = 20 * 1024 * 1024;
 const maxPixels = 12_000_000;
 const pngSignature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+
+export async function readAttachment(input: string, directory: string, encodedLimit: number): Promise<DraftImage> {
+  const path = input.startsWith("~/") ? resolve(homedir(), input.slice(2)) : resolve(directory, input);
+  const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK).catch(() => {
+    throw new Error("Could not open the image file.");
+  });
+  try {
+    const before = await file.stat();
+    if (!before.isFile() || !before.size) throw new Error("Choose a non-empty PNG or JPEG file.");
+    if (Math.ceil(before.size / 3) * 4 > encodedLimit) throw new Error(draftImageLimitMessage);
+    const buffer = Buffer.allocUnsafe(before.size + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const { bytesRead } = await file.read(buffer, length, buffer.length - length, length);
+      if (bytesRead === 0) break;
+      length += bytesRead;
+    }
+    if (length !== before.size || (await file.stat()).mtimeMs !== before.mtimeMs) {
+      throw new Error("This image changed while opening. Try again.");
+    }
+    const bytes = buffer.subarray(0, length);
+    const mimeType = bytes.subarray(0, 8).equals(pngSignature) ? "image/png"
+      : bytes[0] === 255 && bytes[1] === 216 && bytes[2] === 255 ? "image/jpeg" : undefined;
+    if (!mimeType) throw new Error("Choose a PNG or JPEG image.");
+    return { mimeType, data: bytes.toString("base64"), name: basename(path).replace(/\p{Cc}/gu, " ") };
+  } finally {
+    await file.close();
+  }
+}
 
 export function localMarkdownImages(markdown: string): { href: string; alt: string }[] {
   const definitions = new Map<string, string>();

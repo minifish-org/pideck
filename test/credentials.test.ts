@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { PersistentCredentials } from "../src/host/credential-store";
 import { Runtime } from "../src/host/runtime";
 import { CredentialVault } from "../src/main/credentials";
+import { openTerminalCredentials } from "../src/tui/credentials";
 
 test("credential migration and concurrent OAuth writes retain encrypted data across reopen", async () => {
   const directory = await mkdtemp(join(tmpdir(), "pideck-vault-"));
@@ -106,6 +107,58 @@ test("opening a saved profile and reading its model catalog never access the OS 
     if (originalAzure === undefined) delete process.env.AZURE_OPENAI_API_KEY;
     else process.env.AZURE_OPENAI_API_KEY = originalAzure;
     await runtime?.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("terminal vault reuse writes refreshed OAuth credentials back without saving plaintext", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "pideck terminal vault "));
+  const encode = (bytes: Buffer) => Buffer.from(bytes.map(byte => byte ^ 0xa5));
+  const encryption = {
+    async isAsyncEncryptionAvailable() { return true; },
+    getSelectedStorageBackend() { return "gnome_libsecret" as const; },
+    async encryptStringAsync(text: string) { return encode(Buffer.from(text)); },
+    async decryptStringAsync(buffer: Buffer) {
+      return { result: encode(buffer).toString("utf8"), shouldReEncrypt: false };
+    },
+  };
+  const old = {
+    type: "oauth", access: "old-fixture-access", refresh: "old-fixture-refresh", expires: 10,
+  } as const;
+  const refreshed = {
+    type: "oauth", access: "new-fixture-access", refresh: "new-fixture-refresh", expires: 20,
+  } as const;
+  const apiKey = { type: "api_key", key: "saved-fixture-key" } as const;
+  try {
+    const vault = new CredentialVault(directory, encryption);
+    await vault.write("deepseek", apiKey);
+    await vault.write("openai-codex", old);
+    const terminal = await openTerminalCredentials(new CredentialVault(directory, encryption));
+    assert.ok(terminal instanceof PersistentCredentials);
+    assert.equal(terminal.savedConnectionsPending, true);
+    assert.equal(await terminal.passive(() => terminal.read("deepseek")), undefined);
+    assert.deepEqual(await terminal.read("deepseek"), apiKey);
+    assert.deepEqual(await terminal.read("openai-codex"), old);
+    await assert.rejects(terminal.modify("deepseek", async () => ({ type: "api_key", key: "different-key" })), /desktop app/);
+    const refreshing = Promise.withResolvers<void>();
+    const finishRefresh = Promise.withResolvers<void>();
+    const request = terminal.modify("openai-codex", async () => {
+      refreshing.resolve();
+      await finishRefresh.promise;
+      return refreshed;
+    });
+    await refreshing.promise;
+    const closing = terminal.close();
+    await assert.rejects(terminal.modify("openai-codex", async () => old), /closed/);
+    finishRefresh.resolve();
+    await closing;
+    assert.deepEqual(await request, refreshed);
+    const reopened = new CredentialVault(directory, encryption);
+    assert.deepEqual((await reopened.snapshot())["openai-codex"], refreshed);
+    assert.deepEqual((await reopened.snapshot()).deepseek, apiKey);
+    const contents = await readFile(join(directory, "provider-credentials"), "utf8");
+    assert.ok(!contents.includes("fixture-refresh") && !contents.includes("fixture-key"));
+  } finally {
     await rm(directory, { recursive: true, force: true });
   }
 });

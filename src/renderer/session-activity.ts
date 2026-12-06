@@ -1,12 +1,6 @@
 import { useEffect, useState, type RefObject } from 'react';
 import type { ChatView, SessionActivity } from '../shared/api';
 
-export const activityLabels = {
-  running: 'Running',
-  finished: 'Finished',
-  attention: 'Needs attention',
-} satisfies Record<SessionActivity['state'], string>;
-
 export function useSessionActivity() {
   const [items, setItems] = useState<Record<string, SessionActivity>>({});
   useEffect(() => {

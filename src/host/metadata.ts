@@ -4,8 +4,12 @@ import { basename } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { ModelsStore, ModelsStoreEntry } from "@earendil-works/pi-ai";
 import type { ConversationId } from "@earendil-works/pi-durable";
-import type { DraftImage, DraftImageRef, Project, Selection, Session, SessionActivity } from "../shared/api.js";
+import type {
+  DraftImage, DraftImageRef, DraftImportSource, Project, Selection, Session, SessionActivity, StoredDraft,
+  StoredDraftItem, StoredDraftScope,
+} from "../shared/api.js";
 import type { NotificationActivity } from "../shared/transport.js";
+import { maxDraftImageEncoding, maxDraftImages } from "../ui/draft.js";
 
 type DirectoryIdentity = { directory: string; device: string; inode: string };
 type ProjectRow = DirectoryIdentity & Project;
@@ -19,6 +23,22 @@ export type PendingRemoval = {
   conversations: ConversationId[];
 };
 type RemovalRow = { projectId: string; removeProject: 0 | 1; roots: string; conversations: string };
+
+function mergeLegacyDrafts(first: StoredDraft, second: StoredDraft, attachmentsKey?: string): StoredDraft {
+  // Legacy drafts have no per-draft timestamp. Retain distinct unsent text
+  // while preferring the first known queue lease.
+  const queueEdit = first.queueEdit?.loading && second.queueEdit?.id === first.queueEdit.id
+    ? second.queueEdit : first.queueEdit ?? second.queueEdit;
+  const unused = queueEdit === first.queueEdit ? second.queueEdit : first.queueEdit;
+  const editText = unused && unused.text !== queueEdit?.text && unused.text !== unused.original ? unused.text : "";
+  const text = [...new Set([first.text, second.text, editText].filter(Boolean))].join("\n\n");
+  return {
+    text, queueEdit, attachmentsKey,
+    model: first.model ?? second.model, thinking: first.thinking ?? second.thinking,
+    pendingRequestId: text === first.text && attachmentsKey === first.attachmentsKey ? first.pendingRequestId
+      : text === second.text && attachmentsKey === second.attachmentsKey ? second.pendingRequestId : undefined,
+  };
+}
 
 function inspectDirectory(path: string): DirectoryIdentity {
   let directory: string;
@@ -112,6 +132,16 @@ export class Metadata {
           PRIMARY KEY (projectId, draftId, key)
         ) STRICT;
 
+        CREATE TABLE IF NOT EXISTS workspace_drafts (
+          projectId TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+          draftId TEXT NOT NULL,
+          draft TEXT,
+          written INTEGER NOT NULL CHECK (written IN (0, 1)),
+          PRIMARY KEY (projectId, draftId)
+        ) STRICT;
+
+        CREATE TABLE IF NOT EXISTS draft_imports (source TEXT PRIMARY KEY NOT NULL) STRICT;
+
         CREATE TABLE IF NOT EXISTS installation (
           singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
           deviceId TEXT NOT NULL
@@ -152,24 +182,133 @@ export class Metadata {
   readDraftImages({ projectId, draftId, key }: DraftImageRef): DraftImage[] {
     this.requireDraft(projectId, draftId);
     const row = this.db.prepare('SELECT images FROM draft_images WHERE projectId = ? AND draftId = ? AND key = ?')
-      .get(projectId, draftId, key);
+      .get(projectId, draftId, `shared:${key}`);
     if (!row) throw new Error('Saved draft images are unavailable.');
     return JSON.parse(String(row.images));
   }
 
   writeDraftImages({ projectId, draftId, key, images }: DraftImageRef & { images: DraftImage[] }): void {
     this.requireDraft(projectId, draftId);
-    if (!images.length) {
-      this.db.prepare('DELETE FROM draft_images WHERE projectId = ? AND draftId = ?').run(projectId, draftId);
-      return;
-    }
+    const retained = this.draftRow({ projectId, draftId })?.draft?.attachmentsKey;
+    if (!images.length) return;
     this.db.prepare('INSERT OR IGNORE INTO draft_images (projectId, draftId, key, images) VALUES (?, ?, ?, ?)')
-      .run(projectId, draftId, key, JSON.stringify(images));
-    // Keep the previous immutable snapshot until the renderer publishes the new
-    // reference. This bounds storage without breaking an interrupted save.
-    this.db.prepare(`DELETE FROM draft_images WHERE projectId = ? AND draftId = ? AND rowid NOT IN
-      (SELECT rowid FROM draft_images WHERE projectId = ? AND draftId = ? ORDER BY rowid DESC LIMIT 2)`)
-      .run(projectId, draftId, projectId, draftId);
+      .run(projectId, draftId, `shared:${key}`, JSON.stringify(images));
+    // Keep the currently published snapshot and the most recent staged writes.
+    this.db.prepare(`DELETE FROM draft_images WHERE projectId = ? AND draftId = ? AND key GLOB 'shared:*'
+      AND key != ? AND rowid NOT IN (SELECT rowid FROM draft_images WHERE projectId = ? AND draftId = ?
+        AND key GLOB 'shared:*' ORDER BY rowid DESC LIMIT 2)`)
+      .run(projectId, draftId, retained ? `shared:${retained}` : '', projectId, draftId);
+  }
+
+  listDrafts(): StoredDraftItem[] {
+    const rows = this.db.prepare("SELECT projectId, draftId, draft FROM workspace_drafts WHERE draft IS NOT NULL")
+      .all() as (StoredDraftScope & { draft: string })[];
+    return rows.map(({ projectId, draftId, draft }) => ({ projectId, draftId, draft: JSON.parse(draft) as StoredDraft }));
+  }
+
+  private draftRow({ projectId, draftId }: StoredDraftScope) {
+    const row = this.db.prepare("SELECT draft, written FROM workspace_drafts WHERE projectId = ? AND draftId = ?")
+      .get(projectId, draftId) as { draft: string | null; written: number } | undefined;
+    return row && { draft: row.draft ? JSON.parse(row.draft) as StoredDraft : null, written: row.written === 1 };
+  }
+
+  private mergeLegacyImages({ projectId, draftId }: StoredDraftScope, first?: string, second?: string) {
+    if (!first || !second || first === second) return first ?? second;
+    const snapshot = this.db.prepare("SELECT images FROM draft_images WHERE projectId = ? AND draftId = ? AND key = ?");
+    function read(key: string) {
+      try {
+        const row = snapshot.get(projectId, draftId, `shared:${key}`);
+        const images = row && JSON.parse(String(row.images)) as DraftImage[];
+        return Array.isArray(images) && images.every(image => typeof image?.data === "string") ? images : undefined;
+      } catch {
+        return undefined;
+      }
+    }
+    const base = read(first);
+    const incoming = read(second);
+    if (!base || !incoming) return first;
+    const combined = [...base];
+    for (const image of incoming) {
+      if (!combined.some(saved => saved.data === image.data && saved.mimeType === image.mimeType && saved.name === image.name)) {
+        combined.push(image);
+      }
+    }
+    if (combined.length === base.length || combined.length > maxDraftImages
+      || combined.reduce((size, image) => size + image.data.length, 0) > maxDraftImageEncoding) return first;
+    const key = randomUUID();
+    this.db.prepare("INSERT INTO draft_images (projectId, draftId, key, images) VALUES (?, ?, ?, ?)")
+      .run(projectId, draftId, `shared:${key}`, JSON.stringify(combined));
+    return key;
+  }
+
+  private hasDraftScope({ projectId, draftId }: StoredDraftScope) {
+    return Boolean(draftId === "draft" ? this.db.prepare("SELECT 1 FROM projects WHERE id = ?").get(projectId)
+      : this.db.prepare("SELECT 1 FROM sessions WHERE projectId = ? AND id = ?").get(projectId, draftId));
+  }
+
+  private storeDraft({ projectId, draftId }: StoredDraftScope, draft: StoredDraft | null, written: boolean) {
+    const edit = draft?.queueEdit;
+    const queueEdit = edit && { id: edit.id, token: edit.token, text: edit.text, original: edit.original,
+      hasImages: edit.hasImages, loading: edit.loading };
+    const record = draft && { text: draft.text, model: draft.model, thinking: draft.thinking,
+      pendingRequestId: draft.pendingRequestId, attachmentsKey: draft.attachmentsKey, queueEdit };
+    this.db.prepare(`INSERT INTO workspace_drafts (projectId, draftId, draft, written)
+      VALUES (?, ?, ?, ?) ON CONFLICT(projectId, draftId)
+      DO UPDATE SET draft = excluded.draft, written = excluded.written`)
+      .run(projectId, draftId, record ? JSON.stringify(record) : null, Number(written));
+  }
+
+  writeDraft({ draft, ...scope }: StoredDraftScope & { draft: StoredDraft | null }): void {
+    if (!this.hasDraftScope(scope)) return;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      const previous = this.draftRow(scope)?.draft?.attachmentsKey;
+      if (draft?.attachmentsKey && draft.attachmentsKey !== previous && scope.draftId !== "draft") {
+        // A new session can inherit unsent attachments added after a lost
+        // start reply. Keep immutable snapshots scoped to the destination.
+        const key = `shared:${draft.attachmentsKey}`;
+        this.db.prepare(`INSERT OR IGNORE INTO draft_images (projectId, draftId, key, images)
+          SELECT projectId, ?, key, images FROM draft_images WHERE projectId = ? AND draftId = 'draft' AND key = ?`)
+          .run(scope.draftId, scope.projectId, key);
+      }
+      this.storeDraft(scope, draft, true);
+      if (previous && previous !== draft?.attachmentsKey) {
+        this.db.prepare("DELETE FROM draft_images WHERE projectId = ? AND draftId = ? AND key = ?")
+          .run(scope.projectId, scope.draftId, `shared:${previous}`);
+      }
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
+  }
+
+  importDrafts(source: DraftImportSource, items: StoredDraftItem[]): void {
+    if (this.db.prepare("SELECT 1 FROM draft_imports WHERE source = ?").get(source)) return;
+    this.db.exec("BEGIN IMMEDIATE");
+    try {
+      for (const { projectId, draftId, draft: incoming } of items) {
+        const scope = { projectId, draftId };
+        if (!this.hasDraftScope(scope)) continue;
+        const previous = this.draftRow(scope);
+        if (previous?.written) continue;
+        if (incoming.attachmentsKey) {
+          const key = incoming.attachmentsKey;
+          const legacy = source === "terminal" ? `terminal:${key}` : key;
+          this.db.prepare(`INSERT OR IGNORE INTO draft_images (projectId, draftId, key, images)
+            SELECT projectId, draftId, ?, images FROM draft_images WHERE projectId = ? AND draftId = ? AND key = ?`)
+            .run(`shared:${key}`, projectId, draftId, legacy);
+        }
+        const draft = previous?.draft ? mergeLegacyDrafts(previous.draft, incoming,
+          this.mergeLegacyImages(scope, previous.draft.attachmentsKey, incoming.attachmentsKey)) : incoming;
+        this.storeDraft(scope, draft, false);
+      }
+      this.db.prepare("INSERT INTO draft_imports (source) VALUES (?)").run(source);
+      this.db.exec("COMMIT");
+    } catch (error) {
+      this.db.exec("ROLLBACK");
+      throw error;
+    }
   }
 
   listProjects(): Project[] {
@@ -392,6 +531,11 @@ export class Metadata {
         throw new Error("The workspace removal does not match the recorded plan.");
       }
       this.verifyRemoval(plan);
+      this.db.prepare(`
+        DELETE FROM workspace_drafts WHERE projectId = ? AND draftId IN (
+          SELECT id FROM sessions WHERE projectId = ? AND conversationId IN (SELECT value FROM json_each(?))
+        )
+      `).run(plan.projectId, plan.projectId, conversations);
       this.db.prepare(`
         DELETE FROM draft_images WHERE projectId = ? AND draftId IN (
           SELECT id FROM sessions WHERE projectId = ? AND conversationId IN (SELECT value FROM json_each(?))

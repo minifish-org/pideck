@@ -1,6 +1,7 @@
 import type { Pideck, Thinking } from '../shared/api';
-import { draftRequestId, emptyDraft, maxDraftLength, newSessionDraft } from '../ui/draft';
+import { emptyDraft, maxDraftLength, newSessionDraft } from '../ui/draft';
 import type { Attachment, Drafts, QueuedDraftEdit } from '../ui/draft';
+import { createDraftWriter, loadStoredDrafts } from '../ui/draft-store';
 
 export { acceptStartedDraft, completeAttempt, emptyDraft, newSessionDraft, retainKeys, retainQueueEditText, without } from '../ui/draft';
 export type { Attachment, Draft, QueuedDraftEdit, SendAttempt } from '../ui/draft';
@@ -104,7 +105,8 @@ export function readDrafts(): Drafts {
           && legacyEdit.text !== legacyEdit.original) legacyText.push(legacyEdit.text);
         const currentText = [...new Set([text, ...legacyText].filter(Boolean))].join('\n\n');
         const imageKey = typeof attachmentsKey === 'string' && identifier.test(attachmentsKey) ? attachmentsKey : undefined;
-        const savedModel = typeof model === 'string' && model.length <= 320 && /^[a-z0-9-]+\/.+$/i.test(model) ? model : undefined;
+        const savedModel = typeof model === 'string' && model.length <= 320 && !model.includes('\0')
+          && /^[a-z0-9-]+\/.+$/i.test(model) ? model : undefined;
         const savedThinking = typeof thinking === 'string' && ['off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max'].includes(thinking)
           ? thinking as Thinking : undefined;
         if (!currentText && !queueEdit && !imageKey && !savedModel && !savedThinking) continue;
@@ -136,9 +138,17 @@ function rememberImages(attachments: Attachment[], projectId: string, draftId: s
 }
 let imageWrites: Promise<unknown> = Promise.resolve();
 const pendingImages = new WeakMap<Attachment[], Map<string, Promise<string>>>();
-const draftVersions = new Map<string, number>();
+const draftWriters = new WeakMap<Pideck, ReturnType<typeof createDraftWriter>>();
 
-export function flushDraftImages(): Promise<unknown> { return imageWrites; }
+export async function flushDraftImages(): Promise<void> {
+  const api = typeof window === 'undefined' ? undefined : window.pideck;
+  await imageWrites.catch(() => {});
+  if (api) await draftWriters.get(api)?.drain();
+}
+
+export function flushDraftWrite(projectId: string, draftId: string, api: Pideck = window.pideck) {
+  return draftWriters.get(api)?.flush(projectId, draftId) ?? Promise.resolve();
+}
 
 export async function persistDraftImages(projectId: string, draftId: string, attachments: Attachment[], api: Pideck = window.pideck): Promise<string> {
   const existing = imageKeys.get(attachments)?.get(imageScope(projectId, draftId));
@@ -165,6 +175,7 @@ export async function hydrateDraftImages(drafts: Drafts, api: Pideck): Promise<D
       if (!draft.attachmentsKey) return [draftId, draft];
       try {
         const attachments = await api.invoke('draft:images-read', { projectId, draftId, key: draft.attachmentsKey });
+        if (!attachments.length) throw new Error('No saved images.');
         rememberImages(attachments, projectId, draftId, draft.attachmentsKey);
         return [draftId, { ...draft, attachments, imagesUnavailable: undefined }];
       } catch {
@@ -175,52 +186,26 @@ export async function hydrateDraftImages(drafts: Drafts, api: Pideck): Promise<D
   ])));
 }
 
-export function saveDrafts(previous: Drafts, current: Drafts,
-  onError?: (projectId: string, draftId: string, error: unknown) => void) {
-  for (const projectId of new Set([...Object.keys(previous), ...Object.keys(current)])) {
-    const before = previous[projectId] ?? {};
-    const after = current[projectId] ?? {};
-    if (before === after) continue;
-    for (const sessionId of new Set([...Object.keys(before), ...Object.keys(after)])) {
-      const next = after[sessionId];
-      const prior = before[sessionId];
-      const requestId = draftRequestId(next);
-      if (next?.text === prior?.text && requestId === draftRequestId(prior) && next?.attachments === prior?.attachments
-        && next?.model === prior?.model && next?.thinking === prior?.thinking && next?.imagesUnavailable === prior?.imagesUnavailable
-        && next?.queueEdit === prior?.queueEdit) continue;
-      const key = `${draftKey}${projectId}/${sessionId}`;
-      const version = (draftVersions.get(key) ?? 0) + 1;
-      draftVersions.set(key, version);
-      function publish(attachmentsKey?: string) {
-        if (draftVersions.get(key) !== version) return;
-        try {
-          if (next && (next.text || next.queueEdit || attachmentsKey || next.model || next.thinking)) {
-            localStorage.setItem(key, JSON.stringify({ text: next.text, requestId, queueEdit: next.queueEdit,
-              model: next.model, thinking: next.thinking, attachmentsKey }));
-          } else localStorage.removeItem(key);
-          try { sessionStorage.removeItem(key); } catch { /* Storage is optional. */ }
-        } catch {
-          onError?.(projectId, sessionId, new Error('The draft could not be saved. Free local storage and try again.'));
-        }
-      }
-      if (next?.attachments.length) {
-        const attachmentsKey = imageKeys.get(next.attachments)?.get(imageScope(projectId, sessionId));
-        if (attachmentsKey) publish(attachmentsKey);
-        else if (typeof window !== 'undefined' && window.pideck) {
-          // Publish only committed snapshots. A late migration/write must not
-          // replace newer text, restore removed images, or resurrect a deleted draft.
-          void persistDraftImages(projectId, sessionId, next.attachments).then(publish, error => {
-            if (draftVersions.get(key) === version) onError?.(projectId, sessionId, error);
-          });
-        } else publish(next.attachmentsKey);
-      } else {
-        publish(next?.imagesUnavailable ? next.attachmentsKey : undefined);
-        if (!next?.imagesUnavailable && (prior?.attachments.length || prior?.attachmentsKey)
-          && typeof window !== 'undefined' && window.pideck) {
-          imageWrites = imageWrites.catch(() => {}).then(() => window.pideck.invoke('draft:images-write',
-            { projectId, draftId: sessionId, key: crypto.randomUUID(), images: [] })).catch(() => {});
-        }
-      }
-    }
+export async function openStoredDrafts(api: Pideck): Promise<Drafts> {
+  return hydrateDraftImages(await loadStoredDrafts(api, 'desktop', readDrafts()), api);
+}
+
+function draftWriter(api: Pideck) {
+  let writer = draftWriters.get(api);
+  if (!writer) {
+    writer = createDraftWriter(api, (projectId, draftId, attachments) =>
+      imageKeys.get(attachments)?.get(imageScope(projectId, draftId))
+      ?? persistDraftImages(projectId, draftId, attachments, api));
+    draftWriters.set(api, writer);
   }
+  return writer;
+}
+
+export function trackDraftAttachment<T>(operation: Promise<T> | undefined, api: Pideck = window.pideck) {
+  return draftWriter(api).trackAttachment(operation);
+}
+
+export function saveDrafts(previous: Drafts, current: Drafts,
+  onError: (projectId: string, draftId: string, error: unknown) => void, api: Pideck = window.pideck) {
+  draftWriter(api).save(previous, current, onError);
 }

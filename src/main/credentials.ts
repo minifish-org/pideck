@@ -9,6 +9,11 @@ type Encryption = Pick<SafeStorage, "isAsyncEncryptionAvailable" | "getSelectedS
 const unavailable = "Allow access to your system’s credential store and try again.";
 const credentialFile = "provider-credentials";
 const legacyFile = "provider-keys.json";
+export async function hasSavedCredentials(dataDir: string): Promise<boolean> {
+  const files = await Promise.all([credentialFile, legacyFile].map(file =>
+    access(join(dataDir, file)).then(() => true, error => error.code !== "ENOENT")));
+  return files.some(Boolean);
+}
 
 export class CredentialVault {
   private values?: Credentials;
@@ -17,10 +22,8 @@ export class CredentialVault {
 
   constructor(private readonly dataDir: string, private readonly encryption: Encryption) {}
 
-  async hasSavedCredentials(): Promise<boolean> {
-    const files = await Promise.all([credentialFile, legacyFile].map(file =>
-      access(join(this.dataDir, file)).then(() => true, error => error.code !== "ENOENT")));
-    return files.some(Boolean);
+  hasSavedCredentials(): Promise<boolean> {
+    return hasSavedCredentials(this.dataDir);
   }
 
   async snapshot(): Promise<Credentials> {

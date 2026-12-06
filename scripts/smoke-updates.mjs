@@ -35,6 +35,21 @@ function isolatedEnvironment(endpoint) {
   return { ...environment, AZURE_OPENAI_API_KEY: "pideck-smoke-key", AZURE_OPENAI_BASE_URL: endpoint };
 }
 
+async function waitForPersistedDraft(page, { projectId, sessionId, text, revised, legacy = false }) {
+  const result = await page.waitForFunction(async ({ projectId, sessionId, text, revised, legacy }) => {
+    let saved;
+    try {
+      saved = (await window.pideck.invoke("draft:list")).find(item => item.projectId === projectId && item.draftId === sessionId)?.draft;
+    } catch (error) {
+      if (!legacy) throw error;
+      saved = JSON.parse(localStorage.getItem(`pideck.draft.v1/${projectId}/${sessionId}`) ?? "null");
+    }
+    return saved?.text === text && saved.queueEdit?.text === revised && saved;
+  }, { projectId, sessionId, text, revised, legacy });
+  try { return await result.jsonValue(); }
+  finally { await result.dispose(); }
+}
+
 function ownProcesses(executable) {
   return command("/bin/ps", ["-axo", "pid=,command="]).split("\n")
     .map(line => /^\s*(\d+)\s+(.*)$/.exec(line)).filter(Boolean)
@@ -508,10 +523,7 @@ export async function prepareUpdateAcceptance({ baseApp, directory, automaticChe
     assert.equal(projects[0].directory, project);
     const sessions = await page.evaluate(projectId => window.pideck.invoke("session:list", { projectId }), projects[0].id);
     assert.equal(sessions.length, 1);
-    await page.waitForFunction(({ projectId, sessionId, draft, revised }) => {
-      const saved = JSON.parse(localStorage.getItem(`pideck.draft.v1/${projectId}/${sessionId}`) ?? "null");
-      return saved?.text === draft && saved?.queueEdit?.text === revised;
-    }, { projectId: projects[0].id, sessionId: sessions[0].id, draft, revised });
+    await waitForPersistedDraft(page, { projectId: projects[0].id, sessionId: sessions[0].id, text: draft, revised, legacy: true });
     const metadata = readMetadata(profile);
     assert.equal(metadata.workspaceIntegrity, "ok");
     assert.equal(metadata.conversationIntegrity, "ok");
@@ -563,8 +575,8 @@ export async function prepareUpdateAcceptance({ baseApp, directory, automaticChe
     }, seeded.revised);
     assert.equal(await editor.inputValue(), seeded.revised);
     assert.deepEqual(await queue.getByRole("listitem").evaluateAll(rows => rows.map(row => row.dataset.queueId)), seeded.ids);
-    const saved = await page.evaluate(({ projectId, sessionId }) => JSON.parse(localStorage.getItem(`pideck.draft.v1/${projectId}/${sessionId}`)),
-      { projectId: seeded.projects[0].id, sessionId: seeded.sessions[0].id });
+    const saved = await waitForPersistedDraft(page, { projectId: seeded.projects[0].id, sessionId: seeded.sessions[0].id,
+      text: seeded.draft, revised: seeded.revised });
     assert.equal(saved.text, seeded.draft);
     assert.equal(saved.queueEdit.text, seeded.revised);
     await page.getByText(`${seeded.marker}: current run finished.`, { exact: true }).waitFor();
@@ -650,15 +662,14 @@ export async function verifyInstalledUpdate(readinessPath) {
     }, seeded.revised);
     const queueIds = await queue.getByRole("listitem").evaluateAll(rows => rows.map(row => row.dataset.queueId));
     assert.deepEqual(queueIds, seeded.ids);
-    const restored = await page.evaluate(({ projectId, sessionId }) => ({
-      draft: JSON.parse(localStorage.getItem(`pideck.draft.v1/${projectId}/${sessionId}`)),
-      workspace: JSON.parse(localStorage.getItem("pideck.workspace.v1")),
-    }), { projectId: seeded.projects[0].id, sessionId: seeded.sessions[0].id });
-    assert.equal(restored.draft.text, seeded.draft);
-    assert.equal(restored.draft.queueEdit.text, seeded.revised);
-    assert.equal(restored.draft.queueEdit.id, Number(seeded.ids[0]));
-    assert.equal(restored.workspace.projectId, seeded.projects[0].id);
-    assert.equal(restored.workspace.sessions[seeded.projects[0].id], seeded.sessions[0].id);
+    const draft = await waitForPersistedDraft(page, { projectId: seeded.projects[0].id, sessionId: seeded.sessions[0].id,
+      text: seeded.draft, revised: seeded.revised });
+    const workspace = await page.evaluate(() => JSON.parse(localStorage.getItem("pideck.workspace.v1")));
+    assert.equal(draft.text, seeded.draft);
+    assert.equal(draft.queueEdit.text, seeded.revised);
+    assert.equal(draft.queueEdit.id, Number(seeded.ids[0]));
+    assert.equal(workspace.projectId, seeded.projects[0].id);
+    assert.equal(workspace.sessions[seeded.projects[0].id], seeded.sessions[0].id);
     await page.getByText(`${seeded.marker}: current run finished.`, { exact: true }).waitFor();
     await page.locator(".run-clock[data-ended-at]").waitFor();
     const projects = await page.evaluate(() => window.pideck.invoke("project:list"));

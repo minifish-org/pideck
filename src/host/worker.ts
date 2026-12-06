@@ -167,6 +167,12 @@ async function handle(request: HostRequest): Promise<unknown> {
     case "draft:images-write":
       requireOpenWorkspace(payload.projectId);
       return runtime.writeDraftImages(payload);
+    case "draft:list":
+      return runtime.listDrafts();
+    case "draft:write":
+      return runtime.writeDraft(payload);
+    case "draft:import":
+      return runtime.importDrafts(payload);
     case "session:list":
       return runtime.listSessions(payload.projectId);
     case "session:usage":

@@ -1161,10 +1161,9 @@ try {
   const stoppedMessages = await page.getByRole("article", { name: "You", exact: true }).allTextContents();
   assert.ok(stoppedMessages.every(text => [stoppedHold.original, stoppedHold.revised, ...stoppedHold.following]
     .every(stopped => !text.includes(stopped))), "Stopped queued inputs must not become transcript messages.");
-  const persistedDrafts = await page.evaluate(() => Object.entries(localStorage)
-    .filter(([key]) => key.startsWith("pideck.draft.v1/")).map(([, value]) => value));
+  const persistedDrafts = await page.evaluate(() => window.pideck.invoke("draft:list"));
   assert.ok(persistedDrafts.length > 0);
-  for (const draft of persistedDrafts) assert.doesNotMatch(draft, /"(?:recoveredDrafts|recoveryKind)"/);
+  for (const { draft } of persistedDrafts) assert.doesNotMatch(JSON.stringify(draft), /"(?:recoveredDrafts|recoveryKind)"/);
   modelServer.releaseGate(stoppedHold.marker);
 
   const restartedHold = await beginQueueHold("RESTART");

@@ -1,4 +1,4 @@
-import type { Project, Session } from '../shared/api';
+import type { Project, Session } from "../shared/api";
 
 export type SessionSearchResult = { project: Project; session: Session };
 

@@ -44,6 +44,19 @@ export function openTerminalPty(args, { env = process.env, columns = 112, rows =
       mouse(column, row + 1, 0);
       mouse(column, row + 1, 0, "m");
     },
+    dragTranscriptToTop() {
+      const lines = capture().split("\n");
+      const thumb = lines.reduce((bottom, line, index) => {
+        const position = line.lastIndexOf("┃");
+        if (position < 0) return bottom;
+        const column = widthOf(line.slice(0, position)) + 1;
+        return !bottom || column >= bottom.column ? { column, row: index + 1 } : bottom;
+      }, undefined);
+      assert.ok(thumb, `The terminal did not show a scrollbar thumb.\n${lines.join("\n")}`);
+      mouse(thumb.column, thumb.row, 0);
+      mouse(thumb.column - 1, 1, 32);
+      mouse(thumb.column - 1, 1, 0, "m");
+    },
     async waitFor(description, matches, timeout = 10_000) {
       const deadline = Date.now() + timeout;
       let screen;
@@ -75,6 +88,15 @@ async function verify() {
   const imagePath = "preview.png";
   const image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
   const prompt = "Edit example.ts and verify the change.";
+  const newPrompt = "Native continue check for Terminal Stop.";
+  const followUp = "Native tool cancellation: seek newest.";
+  const logMarker = "TUI_FOLDED_LOG_END";
+  const source = [
+    "export const result = 'before';",
+    ...Array.from({ length: 4 }, (_, index) => `// Fixture output ${index + 1}: ${"0123456789 ".repeat(11).trim()}`),
+    `// ${logMarker}`,
+    "",
+  ].join("\n");
   const placeholder = "Message Pideck";
   const partial = "Package stream";
   const reply = "Package stream verified with the real coding tools.";
@@ -90,7 +112,7 @@ async function verify() {
   let contender;
   try {
     await mkdir(project);
-    await writeFile(file, "export const result = 'before';\n");
+    await writeFile(file, source);
     await writeFile(join(project, imagePath), Buffer.from(image, "base64"));
     contender = openTerminalPty([...args, "--project", project], { env: environment });
     await contender.waitFor("an explicit project trust prompt", screen => screen.includes("allow the agent to run commands there? [y/N]"));
@@ -109,19 +131,23 @@ async function verify() {
     contender.close();
     contender = undefined;
 
-    terminal.click(placeholder);
     terminal.paste(prompt);
-    await terminal.waitFor("the pasted first message", screen => screen.includes(prompt));
+    await terminal.waitFor("the first message in the focused composer", screen => screen.includes(prompt));
     terminal.key("Enter");
     await terminal.waitFor("an intermediate Azure SSE delta", screen =>
       screen.includes(partial) && !screen.includes(reply));
     await terminal.waitFor("the settled reply", screen => screen.includes(reply));
-    assert.equal(await readFile(file, "utf8"), "export const result = 'after';\n");
+    assert.equal(await readFile(file, "utf8"), source.replace("'before'", "'after'"));
     assert.ok(provider.requests.some(request => request.input.some(item =>
       item.type === "function_call_output" && String(item.output).includes("export const result = 'after'"))));
+    await terminal.waitFor("a folded shell tool card", screen => screen.includes("Shell ·") && !screen.includes(logMarker));
+    terminal.click("Shell ·");
+    await terminal.waitFor("the expanded shell log", screen => screen.includes(logMarker));
+    terminal.click("Shell ·");
+    await terminal.waitFor("the re-collapsed shell log", screen => screen.includes(reply) && !screen.includes(logMarker));
     terminal.resize(84, 28);
     await terminal.waitFor("the wrapped reply after terminal resize", screen =>
-      screen.includes("Package stream verified with the real coding") && screen.includes("tools.")
+      screen.includes("Package stream verified") && screen.includes("tools.")
         && !screen.includes(reply) && screen.split("\n").every(line => widthOf(line) <= 84));
     await terminal.exit(130);
     terminal.close();
@@ -138,17 +164,35 @@ async function verify() {
     terminal.click("[ New session ]");
     await terminal.waitFor("a new-session draft", screen => screen.includes("What would you like to work on?")
       && screen.includes(placeholder) && screen.includes("Edit example") && !screen.includes("Untitled session"));
-    terminal.click(placeholder);
-    terminal.paste("Native continue check for Terminal Stop.");
+    terminal.paste(newPrompt);
+    await terminal.waitFor("focus in the new-session composer", screen => screen.includes(newPrompt));
     terminal.key("Enter");
     await terminal.waitFor("the running bash tool", screen => screen.includes("Running command") && screen.includes("[ Stop ]"));
+    await terminal.waitFor("the elapsed run clock to advance", screen => /00:0[1-9]\s+\[ Stop \]/.test(screen));
     terminal.click("[ Stop ]");
     await terminal.waitFor("the cancelled task", screen => screen.includes("Cancelled"));
     terminal.click("Edit example");
     await terminal.waitFor("switching back to the saved conversation", screen => screen.includes(reply));
+    terminal.paste(followUp);
+    await terminal.waitFor("focus in the reopened session's composer", screen => screen.includes(followUp));
+    terminal.resize(84, 21);
+    await terminal.waitFor("a transcript with a visible scrollbar", screen =>
+      screen.includes("Package stream") && screen.includes("┃")
+        && screen.split("\n").every(line => widthOf(line) <= 84));
+    terminal.dragTranscriptToTop();
+    await terminal.waitFor("the scrollbar drag to the start of the conversation", screen =>
+      screen.includes("Read · preview.png") && !screen.includes("Package stream"));
+    terminal.click(followUp);
+    assert.ok(!terminal.capture().includes("Package stream"), "Focusing the composer should leave the transcript scrolled up.");
+    terminal.key("Enter");
+    await terminal.waitFor("the new message in the transcript before the reply completes", screen =>
+      screen.includes(followUp) && screen.includes("Running command") && screen.includes("Write a follow-up")
+        && !screen.includes("Read · preview.png"));
+    terminal.click("[ Stop ]");
+    await terminal.waitFor("the cancelled send from a scrolled position", screen => screen.includes("Cancelled"));
 
     await terminal.exit(130);
-    console.log("Terminal trust prompt, Azure SSE, Durable tools, exclusive ownership, resize, image preview, session switching, and cancellation passed.");
+    console.log("Terminal trust prompt, Azure SSE, Durable tools, ownership, resize, images, session focus, folded logs, scrollbar drag, send autoscroll, and cancellation passed.");
   } finally {
     contender?.close();
     terminal?.close();

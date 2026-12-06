@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import type { ChatImage, ImageInput, Selection } from '../shared/api';
 import { imageLoader } from '../ui/message-view';
 import { ImagePreview } from './ImagePreview';
@@ -17,7 +17,7 @@ export function ImageBlock({ image, alt, thumbnail = false, selection, load }: {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>();
   const generation = useRef(0);
-  const source = imageSource(image);
+  const source = useMemo(() => imageSource(image), [image]);
   const deferred = !source && (load ?? imageLoader(window.pideck, selection, image));
   useEffect(() => {
     setLoading(false);

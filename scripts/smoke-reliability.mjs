@@ -163,8 +163,9 @@ try {
   await queued.hover(); await queued.getByRole('button', { name: 'Edit message', exact: true }).click();
   let editor = page.getByRole('textbox', { name: 'Edit queued message', exact: true });
   await editor.fill(edited);
-  const draftKey = `pideck.draft.v1/${project.id}/${session.id}`;
-  const saved = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), draftKey);
+  const loadDraft = async () => (await command('draft:list')).find(item => item.projectId === project.id && item.draftId === session.id)?.draft;
+  await until(async () => (await loadDraft())?.queueEdit?.text === edited, 'persisted queue edit');
+  const saved = await loadDraft();
   assert.equal(saved.queueEdit.text, edited);
   assert.ok(saved.attachmentsKey);
 
@@ -188,7 +189,7 @@ try {
   await until(async () => await editor.inputValue() === edited && !await editor.evaluate(element => element.readOnly), 'automatic renderer recovery');
   assert.equal(countPrompt(hold), 1, 'a renderer crash must not restart the active Durable request');
   assert.equal((await application.evaluate(() => globalThis.__reliability.dialogs)).length, 0, 'the first crash recovers without a dialog');
-  let restored = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), draftKey);
+  let restored = await loadDraft();
   assert.equal(restored.queueEdit.token, saved.queueEdit.token, 'the existing edit reservation is reattached');
   assert.equal(restored.attachmentsKey, saved.attachmentsKey);
   results.checks.push('automatic renderer crash recovery preserves the active request, queue reservation and image draft without resubmission');
@@ -203,7 +204,7 @@ try {
   await application.evaluate(() => globalThis.__reliability.recover({ response: 0 }));
   await reconnectRenderer();
   await until(async () => await editor.inputValue() === edited && !await editor.evaluate(element => element.readOnly), 'manual recovery');
-  restored = await page.evaluate(key => JSON.parse(localStorage.getItem(key)), draftKey);
+  restored = await loadDraft();
   assert.equal(restored.queueEdit.token, saved.queueEdit.token);
   assert.equal(countPrompt(hold), 1);
   const reopened = await command('terminal:open', { projectId: project.id, cols: 100, rows: 24 });

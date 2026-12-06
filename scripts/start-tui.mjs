@@ -13,5 +13,6 @@ if (error) {
   process.stderr.write(`${error}\n`);
   process.exitCode = 1;
 } else {
-  await import(entry.href);
+  const { startTerminal } = await import(entry.href);
+  await startTerminal(process.argv.slice(2));
 }
