@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef, useState, type DragEvent } from 'react';
 import type { ChatView, QueueUpdate, Selection } from '../shared/api';
+import { orderQueuedMessages, updateQueuedMessage } from '../ui/chat-actions';
 import { readableError } from './conversation';
 import { Icon } from './Icons';
 
@@ -53,7 +54,7 @@ export function QueuedMessages({ selection, items = [], canSteer, enabled, editi
   const list = useRef<HTMLOListElement>(null);
   const restore = useRef<{ id: number; removed?: number; steered?: true; move?: Drop } | undefined>(undefined);
   // A steer enters the current run at its next boundary. Follow-ups wait for the run's end.
-  const ordered = items.toSorted((left, right) => Number(right.delivery === 'steer') - Number(left.delivery === 'steer'));
+  const ordered = orderQueuedMessages(items);
   const heldId = editingId ?? items.find(item => item.editing)?.id;
   const canReorder = enabled && !pending && heldId === undefined;
 
@@ -111,7 +112,7 @@ export function QueuedMessages({ selection, items = [], canSteer, enabled, editi
         restore.current = { id: ordered[index + 1]?.id ?? ordered[index - 1]?.id ?? id, removed: id };
       }
       try {
-        await window.pideck.invoke('chat:queue-update', { ...selection, id, ...change });
+        await updateQueuedMessage(window.pideck, selection, id, change);
       } catch (cause) {
         if (restore.current?.removed === id || restore.current?.id === id) restore.current = undefined;
         throw cause;

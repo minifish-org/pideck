@@ -1,6 +1,6 @@
 # Pideck
 
-Pideck is an experimental desktop coding workspace. Each project opens in a local folder with its own Pi Durable conversations, Git review panel, and interactive terminal.
+Pideck is a local coding workspace powered by Pi Durable. Open a project in the Electron desktop app or in a terminal. The desktop app also provides a Git review panel and an interactive shell.
 
 ## Install and requirements
 
@@ -65,6 +65,24 @@ Choose **View → Appearance → Follow System, Light, or Dark** to change the w
 
 Provider credentials are encrypted through the operating system’s credential store. Pideck loads saved credentials on demand when choosing, managing, or using a saved connection. A saved connection that fails its availability check can still be changed or removed. Failed runs retain a bounded, redacted provider diagnostic when available. Supported provider environment variables are available to pi-ai in the trusted workspace process. Pideck excludes them from tool, review, and terminal subprocess environments. On Linux, saving credentials requires a system secret store.
 
+## Run in a terminal
+
+Build from the same checkout and launch the terminal client with Node.js 24.15 or later in the Node 24 series.
+
+```sh
+npm ci --engine-strict
+npm run build
+npm run start:tui -- /path/to/project
+```
+
+Reinstall with Node.js 24 after switching from a Node.js 22 desktop setup to install the optional terminal dependency.
+
+The first launch prompts before adding a folder that the agent can execute commands in. Pass `--trust` to grant that permission explicitly. With no folder argument, the terminal opens a saved project. Use `--session <id>` or `--model <provider/id>` to start at a specific conversation or model. Supply a provider API key through its Pi AI environment variable, such as `DEEPSEEK_API_KEY`. Desktop sign-in and its encrypted credential vault are available in Electron.
+
+Both clients use the same local project and conversation stores by default. Only one client can own a data directory at a time. Quit the other client before reopening that directory, or give the terminal a separate profile with `--data-dir /path/to/profile`. TUI also locks the metadata database used by older Electron builds. If interrupted work needs a provider the terminal cannot use, configure it in the terminal or open the same profile in Electron to resume. The interrupted work stays recoverable.
+
+Both clients open a draft when you choose **New session** and create the session on its first send. The terminal remembers its selected session and unsent text across launches. Tab moves between controls. Use Enter to send, Ctrl+J or Shift+Enter for a newline, **Stop** to cancel a running task, and **Continue** when that run can resume. The transcript supports keyboard and mouse scrolling. PNG and JPEG previews use the terminal's image support or colored character cells. Other formats retain a descriptive label. Use Electron for attachment editing, rich review and diffs, the embedded shell, graphical provider management, and system notifications.
+
 ## Data and privacy
 
 Pideck sends your prompts, attached images, relevant conversation context, and tool results through the model connection you select. Tool results can include source code and command output. Retention and use of those requests are governed by that provider; selecting a local endpoint keeps inference on that endpoint. Browser verification visits the project's URLs and any other URLs requested by the task. Checking for updates makes an anonymous request to GitHub. Pideck does not include a separate product analytics or crash-reporting service.
@@ -109,7 +127,7 @@ The first updater-enabled macOS build must be installed once manually: v0.1.1 an
 
 ## Verify and package
 
-Pull requests run the frontend workflow through Durable and Playwright CLI in addition to the standard checks. Version tags and the workflow's opt-in manual native check also package a macOS app and run packaged, reliability and native lifecycle smoke checks. These checks do not publish a release.
+Pull requests run the Electron frontend workflow through Durable and Playwright CLI and exercise the terminal client in a real PTY with tmux. Version tags and the workflow's opt-in manual native check also package a macOS app and run packaged, reliability and native lifecycle smoke checks. These checks do not publish a release.
 
 ```sh
 npm run typecheck
@@ -118,6 +136,9 @@ npm audit --audit-level=moderate
 npm audit --prefix resources/npm-runtime --omit=dev --audit-level=moderate
 npm run check:licenses
 npm run verify:frontend
+# With Node.js 24 and tmux, after npm run build
+npm run typecheck:tui
+npm run verify:terminal
 npm run package
 npm run check:distribution -- --report output/playwright/distribution.json
 npm run smoke:packaged

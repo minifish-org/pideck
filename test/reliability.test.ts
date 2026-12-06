@@ -7,7 +7,7 @@ import { randomUUID } from 'node:crypto';
 import { fauxAssistantMessage } from '@earendil-works/pi-ai/providers/faux';
 import { safeFailureDetail } from '../src/host/failure-detail';
 import { RendererRecovery } from '../src/main/renderer-recovery';
-import { sessionTree } from '../src/renderer/session-tree';
+import { sessionTree } from '../src/ui/session-tree';
 import { validPayload } from '../src/main/validation';
 import type { Session } from '../src/shared/api';
 import { fauxRuntime, waitForView } from './support/faux-runtime';

@@ -1,49 +1,31 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import type { ChatBlock, ChatGap, ChatMessage, ChatView, Commands, ImageInput, ModelOption, Project, Selection, Session, SessionActivity, StartChat, Thinking } from '../shared/api';
+import type { ChatGap, ChatView, Commands, ImageInput, ModelOption, Project, Selection, Session, SessionActivity, Thinking } from '../shared/api';
 import { Icon } from './Icons';
 import { ImageBlock } from './ChatImage';
 import { Message, type ReviewSelection } from './ChatMessage';
 import { readableError, useConversation } from './conversation';
-import { ModelPicker, modelKey } from './ModelPicker';
+import { ModelPicker } from './ModelPicker';
+import { modelKey, transcriptItems } from '../ui/chat';
+import {
+  acknowledgeDraft, beginQueueEdit, cancelRun, chooseDraftModel, claimQueueEdit, composerState, continueRun, editDraftText, finishQueueEdit,
+  runPresentation, sendDraft,
+} from '../ui/chat-actions';
+import type { RunControlState, RunControlTracker } from '../ui/chat-actions';
+import { MessageInput } from '../ui/composer';
+import { maxDraftLength, newSessionDraft, retainQueueEditText } from '../ui/draft';
+import type { Attachment, Draft } from '../ui/draft';
 import { QueuedMessages } from './QueuedMessages';
 import { RunClock } from './RunClock';
 import { useReadSessionActivity } from './session-activity';
-import type { Attachment, Draft, ReadingPosition, SendAttempt } from './preferences';
-import { completeAttempt, hydrateDraftImages, newSessionDraft, persistDraftImages, retainQueueEditText } from './preferences';
-import { defaultThinking, readProjectThinking, saveProjectThinking } from './thinking-preference';
+import type { ReadingPosition } from './preferences';
+import { hydrateDraftImages, persistDraftImages } from './preferences';
+import { readProjectThinking, saveProjectThinking } from './thinking-preference';
 import './chat.css';
 
-type ToolBlock = Extract<ChatBlock, { type: 'tool' }>;
-
-const toolPhases: Record<string, string> = {
-  read: 'Reading file…', write: 'Writing file…', edit: 'Editing file…', bash: 'Running command…',
-};
 const thinkingLabels: Record<Thinking, string> = {
   off: 'Off', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Maximum',
 };
-
-function runPhase(messages: ChatMessage[]): { label: string; detail?: string } {
-  for (let index = messages.length - 1; index >= 0; index--) {
-    const message = messages[index]!;
-    if (message.role === 'user') break;
-    const active = message.blocks.findLast((block): block is ToolBlock =>
-      block.type === 'tool' && (block.status === 'pending' || block.status === 'running'));
-    if (active) {
-      if (active.status === 'pending') return { label: 'Preparing tool…' };
-      const detail = active.arguments?.command ?? active.path;
-      return {
-        label: Object.hasOwn(toolPhases, active.name) ? toolPhases[active.name] : 'Running tool…',
-        detail: typeof detail === 'string' ? detail : undefined,
-      };
-    }
-  }
-  const latest = messages.at(-1);
-  const output = latest?.role === 'assistant' ? latest.blocks.at(-1) : undefined;
-  if (output?.type === 'text' && output.text.trim()) return { label: 'Writing response…' };
-  if (output?.type === 'thinking') return { label: 'Thinking…' };
-  return { label: 'Waiting for the model…' };
-}
 
 export function EmptyScene({ icon, title, children }: {
   icon: 'mark' | 'folderPlus' | 'chat';
@@ -132,11 +114,10 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
   const { view, watchId, connected: watchConnected, error: connectionError, retry, loadEarlier } =
     useConversation({ projectId: project.id, sessionId: session?.id }, currentPosition);
   const connected = !session || watchConnected;
-  const [stopping, setStopping] = useState(false);
-  const [continuing, setContinuing] = useState(false);
-  const [runControlError, setRunControlError] = useState<string>();
-  const runControlPending = useRef<'cancel' | 'continue' | undefined>(undefined);
-  const continueRequest = useRef<{ failureTaskId?: number; requestId: string } | undefined>(undefined);
+  const [runControl, setRunControl] = useState<RunControlState>({ stopping: false, continuing: false });
+  const { stopping, continuing, error: runControlError } = runControl;
+  const runTracker = useRef<RunControlTracker>({});
+  const updateRunControl = (patch: Partial<RunControlState>) => setRunControl(current => ({ ...current, ...patch }));
   const [jumpVisible, setJumpVisible] = useState(false);
   const [readingHistory, setReadingHistory] = useState(false);
   const [historyError, setHistoryError] = useState<string>();
@@ -167,45 +148,32 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
   const { text, attachments, queueEdit } = draft;
 
   const hasMessages = Boolean(view?.messages.length || view?.hasEarlier || view?.gaps?.length);
-  const busy = view?.status === 'running' || view?.status === 'cancelling';
-  const agentCompacting = view?.activity?.kind === 'compacting';
-  const activeKey = view?.model && modelKey(view.model);
-  const desiredModel = busy ? activeKey : draft.model || activeKey || defaultModel;
-  const resolveModel = (catalog: ModelOption[]) => desiredModel
-    ? catalog.find((option) => modelKey(option) === desiredModel)
-    : catalog.find((option) => option.configured);
-  const model = resolveModel(models);
+  const composer = composerState({
+    draft, view, models, connected, selection, defaultModel, savedConnectionsPending,
+    readProjectThinking: () => readProjectThinking(project.id), stopping, continuing, queueSaving, queueReady,
+  });
+  const { busy, agentCompacting, activeKey, desiredModel, model, awaitingSavedModel, canAttach, thinking, canSend, canSaveQueue, queueing } = composer;
   const desiredProvider = model?.provider ?? desiredModel?.split('/')[0];
   const providerName = model?.providerName ?? models.find(option => option.provider === desiredProvider)?.providerName ?? desiredProvider;
   const modelName = model?.name ?? (desiredModel ? desiredModel.slice(desiredModel.indexOf('/') + 1) : undefined);
   const catalogReady = modelsReady && !modelsError && !savedConnectionsPending;
   const setupRequired = !busy && catalogReady && !models.some((option) => option.configured);
-  const awaitingSavedModel = savedConnectionsPending && !model?.configured;
-  const canAttach = Boolean(model?.configured || awaitingSavedModel) && (model?.supportsImages ?? awaitingSavedModel);
-  function resolveThinking(option: ModelOption | undefined): Thinking {
-    const preferred = busy ? view?.thinking : draft.thinking ?? (option && modelKey(option) === activeKey ? view?.thinking : undefined);
-    if (preferred && option?.thinking.includes(preferred)) return preferred;
-    return defaultThinking(option?.thinking ?? [], busy ? undefined : readProjectThinking(project.id));
-  }
-  const thinking = resolveThinking(model);
-  const hasDraft = Boolean(text.trim() || attachments.length);
   const startingSession = !session && draft.sending;
   const empty = connected && !hasMessages && !view?.error && !busy && !agentCompacting;
-  const canSend = !queueEdit && connected && !agentCompacting && !stopping && !continuing && !draft.sending && !draft.reading
-    && view?.status !== 'cancelling' && Boolean(model?.configured || awaitingSavedModel)
-    && hasDraft && !draft.imagesUnavailable && (!attachments.length || canAttach);
-  const canSaveQueue = Boolean(selection && queueEdit && connected && !stopping && !continuing && !queueSaving && !draft.sending
-    && view?.status !== 'cancelling' && view?.queued?.some(item => item.id === queueEdit.id)
-    && queueReady === queueEdit.token && (queueEdit.text.trim() || queueEdit.hasImages));
-  const gaps = view?.gaps ?? [];
+  const { entries, trailingGaps } = transcriptItems(view);
 
   useEffect(() => {
-    if (runControlPending.current !== 'cancel' && (!connected || (!busy && !agentCompacting))) setStopping(false);
+    if (runTracker.current.pending !== 'cancel' && (!connected || (!busy && !agentCompacting))) {
+      setRunControl(current => current.stopping ? { ...current, stopping: false } : current);
+    }
   }, [agentCompacting, busy, connected]);
 
   useEffect(() => {
-    if (busy || !view?.canContinue || view.runOutcome?.taskId !== continueRequest.current?.failureTaskId) setContinuing(false);
-    setRunControlError(undefined);
+    const retain = !busy && view?.canContinue && view.runOutcome?.taskId === runTracker.current.request?.failureTaskId;
+    setRunControl(current => {
+      const continuing = Boolean(retain && current.continuing);
+      return continuing !== current.continuing || current.error !== undefined ? { ...current, continuing, error: undefined } : current;
+    });
   }, [busy, view?.canContinue, view?.runOutcome?.taskId]);
 
   const cancelTool = useCallback(async (taskId: number) => {
@@ -227,7 +195,7 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
   }, [queueEdit, queueSaving, updateDraft, view, watchConnected]);
 
   useEffect(() => {
-    if (!queueEdit || !session || !watchConnected) {
+    if (!queueEdit || !selection || !watchConnected) {
       setQueueContent(undefined);
       queueClaim.current = undefined;
       return;
@@ -237,65 +205,28 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
     if (queueClaim.current === claim) return;
     let active = true;
     setQueueContent(undefined);
-    void window.pideck.invoke('chat:queue-edit-start', {
-      projectId: project.id, sessionId: session.id, id: edit.id, token: edit.token,
-    }).then(content => {
-      if (!active) return;
-      const { token, text, images } = content;
-      const hasImages = images.length > 0;
-      queueClaim.current = `${watchId}/${token}`;
-      setQueueContent(content);
-      updateDraft(current => current.queueEdit?.token === edit.token
-        ? { ...current, error: undefined, queueEdit: current.queueEdit.loading
-          ? { id: edit.id, token, text, original: text, hasImages }
-          : { ...current.queueEdit, token, hasImages } } : current);
-    }, cause => {
-      if (active) updateDraft(current => current.queueEdit?.token === edit.token
-        ? { ...current, error: readableError(cause) } : current);
+    void claimQueueEdit({
+      api: window.pideck, selection, edit, updateDraft, isActive: () => active,
+      onAcquired(content) {
+        queueClaim.current = `${watchId}/${content.token}`;
+        setQueueContent(content);
+      },
     });
     return () => { active = false; };
-  }, [project.id, queueEdit?.id, queueEdit?.token, queueRetry, session?.id, updateDraft, watchConnected, watchId]);
+  }, [queueEdit?.id, queueEdit?.token, queueRetry, selection, updateDraft, watchConnected, watchId]);
 
   function editQueuedMessage(id: number) {
     queueClaim.current = undefined;
     setQueueContent(undefined);
     // App persists this intent in its layout effect before the lease effect runs.
     // A close or lost reply can then reconnect the exact reservation on reopening.
-    updateDraft(current => current.queueEdit ? current : { ...current,
-      queueEdit: { id, token: crypto.randomUUID(), text: '', original: '', hasImages: false, loading: true }, error: undefined });
+    updateDraft(current => beginQueueEdit(current, id));
   }
 
-  async function cancelQueueEdit() {
-    const edit = queueEdit;
-    if (!edit || !selection || queueSaving || queueReady !== edit.token) return;
-    setQueueSaving(true);
-    update({ error: undefined });
-    try {
-      await window.pideck.invoke('chat:queue-edit-finish', { ...selection, id: edit.id, token: edit.token });
-      updateDraft(current => current.queueEdit?.token === edit.token ? { ...current, queueEdit: undefined, error: undefined } : current);
-    } catch (cause) {
-      updateDraft(current => current.queueEdit?.token === edit.token ? { ...current, error: readableError(cause) } : current);
-    } finally {
-      setQueueSaving(false);
-      textarea.current?.focus({ preventScroll: true });
-    }
-  }
-
-  async function saveQueueEdit() {
-    const edit = queueEdit;
-    if (!edit || !selection || !canSaveQueue) return;
-    setQueueSaving(true);
-    update({ error: undefined });
-    try {
-      await window.pideck.invoke('chat:queue-edit-finish', { ...selection, id: edit.id, token: edit.token, text: edit.text });
-      updateDraft(current => current.queueEdit?.token === edit.token ? { ...current, queueEdit: undefined, error: undefined } : current);
-    } catch (cause) {
-      updateDraft(current => current.queueEdit?.token === edit.token ? { ...current, error: readableError(cause) } : current);
-    } finally {
-      setQueueSaving(false);
-      textarea.current?.focus({ preventScroll: true });
-    }
-  }
+  const finishEdit = (save: boolean) => finishQueueEdit({
+    api: window.pideck, selection, edit: queueEdit, save, canSave: canSaveQueue, ready: queueReady, saving: queueSaving,
+    updateDraft, setSaving: setQueueSaving, onSettled: () => textarea.current?.focus({ preventScroll: true }),
+  });
 
   function jumpToLatest() {
     const element = scroll.current;
@@ -357,12 +288,8 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
   }, [hasMessages]);
 
   useEffect(() => {
-    const attempt = draft.attempt;
-    const id = attempt?.requestId ?? draft.pendingRequestId;
-    if (!id || !view) return;
-    if (view.messages.some((message) => message.requestId === id) || view.queued?.some((queued) => queued.requestId === id)) {
-      updateDraft((current) => attempt ? completeAttempt(current, attempt)
-        : current.pendingRequestId === id ? { ...current, text: '', pendingRequestId: undefined } : current);
+    if (draft.attempt || draft.pendingRequestId) {
+      updateDraft(current => acknowledgeDraft(current, draft, view));
     }
   }, [draft.attempt, draft.pendingRequestId, updateDraft, view]);
 
@@ -377,84 +304,16 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
     toolStates.current = next;
   }, [connected, onWorkspaceChange, view]);
 
-  async function send() {
-    if (!canSend) return;
-    const previous = draft.attempt;
-    const requestId = previous?.text === text && previous.attachments === attachments
-      ? previous.requestId : draft.pendingRequestId ?? crypto.randomUUID();
-    const attempt: SendAttempt = { text, attachments, requestId };
-    update({ attempt, sending: true, error: undefined });
-    textarea.current?.focus({ preventScroll: true });
-    try {
-      const destination = awaitingSavedModel ? resolveModel(await onLoadSavedModels()) : model;
-      if (awaitingSavedModel && !form.current) {
-        updateDraft((current) => current.attempt?.requestId === requestId ? { ...current, sending: false } : current);
-        return;
-      }
-      if (!destination?.configured) throw new Error(desiredModel
-        ? 'The selected model is unavailable. Choose another model or check its connection.'
-        : 'Connect a model provider to send your message.');
-      if (attachments.length && !destination.supportsImages) throw new Error('Choose a model that accepts images.');
-      const input: StartChat = {
-        projectId: project.id, requestId, text, model: { provider: destination.provider, id: destination.id },
-        thinking: resolveThinking(destination),
-        images: attachments.length ? attachments.map(({ data, mimeType }) => ({ data, mimeType })) : undefined,
-      };
-      if (selection) {
-        await window.pideck.invoke('chat:send', { ...input, ...selection, delivery: queueing ? 'follow-up' : 'send' });
-        updateDraft((current) => completeAttempt(current, attempt));
-        jumpToLatest();
-        onSent();
-      } else {
-        const started = await window.pideck.invoke('chat:start', input);
-        onStarted(started);
-      }
-    } catch (error) {
-      updateDraft((current) => current.attempt?.requestId === attempt.requestId
-        ? { ...current, sending: false, error: readableError(error) }
-        : current);
-    }
-  }
-
-  async function cancel() {
-    if (!selection || runControlPending.current) return;
-    runControlPending.current = 'cancel';
-    setStopping(true);
-    setRunControlError(undefined);
-    try {
-      await window.pideck.invoke('chat:cancel', selection);
-    } catch (error) {
-      setRunControlError(readableError(error));
-      setStopping(false);
-    } finally {
-      runControlPending.current = undefined;
-      setStopping(false);
-    }
-  }
-
-  async function continueRun() {
-    if (!selection || !view?.canContinue || runControlPending.current || busy) return;
-    runControlPending.current = 'continue';
-    setContinuing(true);
-    setRunControlError(undefined);
-    const failureTaskId = view.runOutcome?.taskId;
-    if (!continueRequest.current || continueRequest.current.failureTaskId !== failureTaskId) {
-      continueRequest.current = { failureTaskId, requestId: crypto.randomUUID() };
-    }
-    try {
-      const catalog = awaitingSavedModel ? await onLoadSavedModels() : models;
-      const destination = resolveModel(catalog);
-      if (!destination?.configured) throw new Error('Connect this model provider or choose an available model.');
-      await window.pideck.invoke('chat:continue', { ...selection, requestId: continueRequest.current.requestId,
-        model: { provider: destination.provider, id: destination.id }, thinking: resolveThinking(destination) });
-      jumpToLatest();
-    } catch (error) {
-      setRunControlError(readableError(error));
-      setContinuing(false);
-    } finally {
-      runControlPending.current = undefined;
-    }
-  }
+  const send = () => sendDraft({
+    api: window.pideck, projectId: project.id, selection, draft, composer, updateDraft, loadSavedModels: onLoadSavedModels,
+    isActive: () => Boolean(form.current), onPending: () => textarea.current?.focus({ preventScroll: true }),
+    onSent: () => { jumpToLatest(); onSent(); }, onStarted,
+  });
+  const cancel = () => cancelRun({ api: window.pideck, selection, control: runTracker.current, update: updateRunControl });
+  const resume = () => continueRun({
+    api: window.pideck, selection, view, composer, control: runTracker.current, update: updateRunControl,
+    loadSavedModels: onLoadSavedModels, onAccepted: jumpToLatest,
+  });
 
   async function addFiles(files: File[]) {
     if (draft.reading || draft.sending || draft.imagesUnavailable || !files.length) return;
@@ -517,35 +376,16 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
     }
   }, [connected, forking, onFork, updateDraft]);
 
-  function renderGaps(beforeMessageId?: string) {
-    return gaps.filter((gap) => gap.beforeMessageId === beforeMessageId).map((gap) => (
+  function renderGaps(gaps: ChatGap[]) {
+    return gaps.map((gap) => (
       <button key={`${gap.after}:${gap.upTo}`} className="button history-button" type="button"
         disabled={!connected || readingHistory} onClick={() => void showEarlier(gap)}>Load messages here</button>
     ));
   }
 
-  const retryTime = view?.activity?.kind === 'retrying' && view.activity.retryAt
-    ? new Date(view.activity.retryAt).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }) : undefined;
-  const progress = busy && view ? runPhase(view.messages) : undefined;
-  const runOutcome = !busy && !agentCompacting ? view?.runOutcome : undefined;
-  const runState = continuing ? 'continuing' : stopping || view?.status === 'cancelling' ? 'cancelling'
-    : busy || agentCompacting ? 'running' : runOutcome?.kind ?? (view?.error || runControlError ? 'failed' : view?.canContinue ? 'ready' : undefined);
-  const runStatus = runControlError ?? (continuing ? 'Continuing…'
-    : stopping || view?.status === 'cancelling' ? 'Cancelling…'
-    : agentCompacting ? 'Summarizing context…'
-    : view?.activity?.kind === 'retrying' ? retryTime ? `Model retry scheduled for ${retryTime}` : 'Retrying the model…'
-    : view?.activity?.kind === 'waiting' ? 'Waiting for the provider…'
-    : progress?.label ?? (runOutcome?.kind === 'cancelled' ? 'Cancelled' : runOutcome?.message ?? view?.error
-      ?? (view?.canContinue ? 'Ready to continue' : undefined)));
-  const runDetail = progress?.label === runStatus ? progress?.detail : undefined;
+  const { runState, runStatus, runDetail, cancelScope, controlIsContinue, showRunControl, runControlEnabled, showRunClock } =
+    runPresentation(view, runControl, connected, draft.sending, queueSaving);
   const composerImages = queueEdit ? (queueContent?.token === queueEdit.token ? queueContent.images : []) : attachments;
-  const queuedCount = view?.queued?.length ?? 0;
-  const cancelScope = queuedCount ? `Cancel also withdraws ${queuedCount} queued message${queuedCount === 1 ? '' : 's'}.` : undefined;
-  const controlIsContinue = continuing || !busy && !agentCompacting && !stopping && Boolean(view?.canContinue);
-  const showRunControl = busy || agentCompacting || stopping || continuing || view?.canContinue;
-  const runControlEnabled = showRunControl && connected && !stopping && !continuing && view?.status !== 'cancelling' && !draft.sending && !queueSaving;
-  const showRunClock = view?.runStartedAt !== undefined && Number.isFinite(view.runStartedAt)
-    && (view.runEndedAt === undefined || Number.isFinite(view.runEndedAt));
   const showModelRecovery = !busy && !agentCompacting && !continuing && !queueEdit
     && catalogReady && !setupRequired && Boolean(desiredModel) && !model?.configured;
   const composerStatus = draft.sending ? awaitingSavedModel ? 'Loading saved models…' : 'Sending…'
@@ -559,7 +399,15 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
             Connect {providerName ?? 'provider'}
           </button>}
     </> : undefined;
-  const queueing = (busy || Boolean(view?.queued?.some(item => item.editing))) && !agentCompacting;
+  const field = MessageInput({
+    value: queueEdit?.text ?? text,
+    editing: Boolean(queueEdit),
+    opening: queueEdit?.loading,
+    queueing,
+    readOnly: queueSaving || Boolean(queueEdit && queueReady !== queueEdit.token),
+    onChange: value => updateDraft(current => editDraftText(current, value, queueEdit?.id)),
+    onSubmit: () => form.current?.requestSubmit(),
+  }).props;
   const submitLabel = queueing ? 'Queue next' : 'Send';
   const thinkingOptions = model?.configured && model.thinking.length > 1 ? { level: thinking, labels: thinkingLabels } : undefined;
   const displayedThinking = busy ? view?.thinking ?? (activeKey ? 'off' : undefined) : model?.configured ? thinking : undefined;
@@ -611,15 +459,15 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
             {view?.hasEarlier && <button className="button history-button" type="button" disabled={!connected || readingHistory}
               onClick={() => void showEarlier()}>{readingHistory ? 'Loading history…' : 'Load earlier messages'}</button>}
             {historyError && <div className="notice" role="alert"><Icon name="alert" /><span>{historyError}</span></div>}
-            {view?.messages.map((message) => (
+            {entries.map(({ message, gaps }) => (
               <div className={`chat-turn chat-turn--${message.role}`} key={message.id}>
-                {renderGaps(message.id)}
+                {renderGaps(gaps)}
                 <Message message={message} project={project} selection={selection} onReview={onReview} onFork={connected && !forking ? fork : undefined}
                   toolDisclosure={toolDisclosure} onToolExpand={setToolExpanded}
                   onCancelTool={connected && !stopping && view?.status !== 'cancelling' ? cancelTool : undefined} />
               </div>
             ))}
-            {renderGaps()}
+            {renderGaps(trailingGaps)}
           </div>
         ) : null}
       </div>
@@ -667,10 +515,10 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
               if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
             }} onClick={event => {
               if (event.detail > 1) return;
-              void (controlIsContinue ? continueRun() : cancel());
+              void (controlIsContinue ? resume() : cancel());
             }}><Icon name={controlIsContinue ? 'play' : 'stop'} /></button>}
         </div>}
-        <form className="composer" ref={form} onSubmit={(event) => { event.preventDefault(); void (queueEdit ? saveQueueEdit() : send()); }}>
+        <form className="composer" ref={form} onSubmit={(event) => { event.preventDefault(); void (queueEdit ? finishEdit(true) : send()); }}>
           {composerImages.length > 0 && <div className="attachments" role="group"
             aria-label={queueEdit ? 'Queued message attachments' : 'Message attachments'}>
             {composerImages.map((image, index) => (
@@ -683,25 +531,19 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
               </div>
             ))}
           </div>}
-          <textarea ref={textarea} id="prompt" value={queueEdit?.text ?? text} maxLength={200000} rows={2}
-            aria-label={queueEdit ? 'Edit queued message' : 'Message Pideck'} readOnly={queueSaving || Boolean(queueEdit && queueReady !== queueEdit.token)}
-            placeholder={queueEdit ? queueEdit.loading ? 'Opening queued message…' : 'Edit queued message…' : queueing ? 'Write a follow-up…' : 'Message Pideck…'}
-            onChange={(event) => {
-              const value = event.target.value;
-              updateDraft(current => queueEdit && current.queueEdit?.id === queueEdit.id
-                ? { ...current, queueEdit: { ...current.queueEdit, text: value }, error: undefined }
-                : queueEdit ? current : { ...current, text: value, pendingRequestId: undefined, error: undefined });
-            }}
+          <textarea ref={textarea} id="prompt" value={field.value} maxLength={maxDraftLength} rows={2}
+            aria-label={field.label} readOnly={field.readOnly} placeholder={field.placeholder}
+            onChange={(event) => field.onChange(event.currentTarget.value)}
             onKeyDown={(event) => {
               if (queueEdit && event.key === 'Escape' && !event.nativeEvent.isComposing) {
                 event.preventDefault();
                 event.stopPropagation();
-                cancelQueueEdit();
+                void finishEdit(false);
                 return;
               }
               if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
                 event.preventDefault();
-                form.current?.requestSubmit();
+                field.onSubmit();
               }
             }}
             onPaste={(event) => {
@@ -748,7 +590,7 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
                     }}
                     onChoose={(option) => {
                       const key = modelKey(option);
-                      update({ model: key, thinking: model && modelKey(model) === key ? draft.thinking : undefined, error: undefined });
+                      updateDraft(current => chooseDraftModel(current, key, model && modelKey(model)));
                       onModelChosen(key);
                     }} /> : !modelsError && <span className="composer-current-model">Loading models…</span>}
               </>}
@@ -756,7 +598,7 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
             <div className="composer-actions">
               {queueEdit ? <div className="queue-edit-actions" role="group" aria-label="Queue edit actions">
                 <button className="icon-button" type="button" aria-label="Cancel queue edit" title="Cancel editing (Esc)"
-                  disabled={queueSaving || queueReady !== queueEdit.token} onClick={() => void cancelQueueEdit()}><Icon name="close" /></button>
+                  disabled={queueSaving || queueReady !== queueEdit.token} onClick={() => void finishEdit(false)}><Icon name="close" /></button>
                 <button className="button button--primary queue-save-button" type="submit" aria-label="Save queued message"
                   title="Save queued message (Enter)" disabled={!canSaveQueue} aria-busy={queueSaving || undefined}>
                   <Icon name={queueSaving ? 'spinner' : 'check'} />

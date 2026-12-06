@@ -1,11 +1,9 @@
 import { useDeferredValue, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
-import type { ModelOption, ModelRef, Thinking } from '../shared/api';
+import type { ModelOption, Thinking } from '../shared/api';
 import { Icon } from './Icons';
 import { readableError } from './conversation';
 
-export function modelKey(model: ModelRef) {
-  return `${model.provider}/${model.id}`;
-}
+import { modelKey } from '../ui/chat';
 
 function contextLabel(tokens: number) {
   return new Intl.NumberFormat('en', { notation: 'compact', maximumFractionDigits: tokens < 1_000_000 ? 0 : 2 })

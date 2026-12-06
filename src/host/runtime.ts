@@ -1,13 +1,14 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, mkdir, mkdtemp, readdir, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { BACKGROUND_CONTEXT, withCancel, type Context } from "@earendil-works/chord/context";
 import { InMemoryCredentialStore, type Api, type CredentialStore, type ImageContent, type Model } from "@earendil-works/pi-ai";
 import { getSupportedThinkingLevels, type Models } from "@earendil-works/pi-ai/models";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import {
   AgentDoc, configure, createRegistry, defineExtension, DeletionRefused, Harness, InboxDoc, LiveDoc, section, ToolTask, UsageDoc,
-  type Conversation, type ConversationId, type EntryId, type InputSubmissionDraft, type TaskId,
+  type Conversation, type ConversationId, type EntryId, type HarnessOptions, type InputSubmissionDraft, type TaskId,
 } from "@earendil-works/pi-durable";
 import { err, ExecutionError, FileError, ok, type ShellExecOptions } from "@earendil-works/pi-durable/env";
 import { NodeExecutionEnv } from "@earendil-works/pi-durable/env/node";
@@ -35,11 +36,42 @@ import { SessionActivities } from "./session-activity.js";
 import { reviewWrites } from "./write-review.js";
 import { Automation } from "./automation.js";
 import { resolveReplyImage } from "./reply-images.js";
+import { requireRecoveryCredentials } from "./recovery-credentials.js";
 
 const context = BACKGROUND_CONTEXT;
 // Keep most of the utility process's shutdown deadline for storage and browser cleanup.
 export const shutdownDrainBudgetMs = 1_500;
 const processLifetime = randomUUID();
+
+function workspaceOpenError(error: unknown) {
+  const code = (error as { errcode?: number } | null)?.errcode;
+  return code !== undefined && (code & 0xff) === 5
+    ? new Error("This Pideck workspace is already open. Close the other Pideck instance or choose a different data directory.")
+    : error;
+}
+
+function claimWorkspace(directory: string): DatabaseSync {
+  // Use a separate database so the live stores retain their normal journal
+  // modes. The operating system releases this lease even after a crash.
+  const lease = new DatabaseSync(join(directory, "workspace-owner.sqlite"));
+  try {
+    lease.exec("BEGIN EXCLUSIVE");
+    return lease;
+  } catch (error) {
+    lease.close();
+    throw workspaceOpenError(error);
+  }
+}
+
+async function openHarness(path: string, options: HarnessOptions) {
+  const storage = await openNodeSqliteStorage(path, { secureDelete: true });
+  try {
+    return { storage, harness: await Harness.open(storage, options, context) };
+  } catch (error) {
+    await storage.close(context).catch(() => {});
+    throw error;
+  }
+}
 const instructions = [
   "You are Pideck, a coding agent working in the user's selected local project.",
   "Inspect relevant files before editing. Read AGENTS.md in relevant subdirectories for instructions scoped to those files.",
@@ -141,6 +173,7 @@ export class Runtime {
 
   private constructor(
     private readonly metadata: Metadata,
+    private readonly workspaceLease: DatabaseSync,
     private readonly harness: Harness,
     readonly models: Models,
     private readonly outputRoot: string,
@@ -161,12 +194,15 @@ export class Runtime {
     closedWindows: readonly number[] = [],
     automationOptions?: { resourcesDirectory: string; stateDirectory: string; launcherPath?: string },
     appVersion?: string,
+    options: { terminal?: true } = {},
   ): Promise<Runtime> {
     await mkdir(dataDir, { recursive: true, mode: 0o700 });
-    const metadata = new Metadata(join(dataDir, "workspace.sqlite"));
-    const durablePath = join(dataDir, "conversations.sqlite");
-    const outputRoot = join(dataDir, "tool-output");
+    const workspaceLease = claimWorkspace(dataDir);
+    let openedMetadata: Metadata | undefined;
     try {
+      const metadata = openedMetadata = new Metadata(join(dataDir, "workspace.sqlite"), options.terminal);
+      const durablePath = join(dataDir, "conversations.sqlite");
+      const outputRoot = join(dataDir, "tool-output");
       const models = suppliedModels ?? builtinModels({
         credentials,
         modelsStore: metadata.modelsStore,
@@ -200,8 +236,14 @@ export class Runtime {
           projectInstructions,
         ],
       }));
-      const storage = await openNodeSqliteStorage(durablePath, { secureDelete: true });
-      const harness = await Harness.open(storage, {
+      if (options.terminal) {
+        // Read-only opens neither recover nor dispatch tasks. If this client
+        // cannot resume them, leave their durable task records for Electron.
+        const { harness: viewer } = await openHarness(durablePath, { models, registry, readOnly: true });
+        try { await requireRecoveryCredentials(viewer, models); }
+        finally { await viewer.close(context); }
+      }
+      const { storage, harness } = await openHarness(durablePath, {
         models,
         registry,
         onReport: report => {
@@ -213,8 +255,8 @@ export class Runtime {
           return new ToolEnvironment(cwd, join(outputRoot, String(conversationId)), automation
             ? { runtime: automation, projectId: project.id, conversationId: String(conversationId) } : undefined);
         },
-      }, context);
-      const runtime = new Runtime(metadata, harness, models, outputRoot, imageProcessor,
+      });
+      const runtime = new Runtime(metadata, workspaceLease, harness, models, outputRoot, imageProcessor,
         savedCredentials, onStorageFailure, lifetimeId, automation);
       for (const windowId of closedWindows) runtime.closedEditOwners.add(windowId);
       try {
@@ -236,8 +278,9 @@ export class Runtime {
       }
       return runtime;
     } catch (error) {
-      metadata.close();
-      throw error;
+      try { openedMetadata?.close(); }
+      finally { workspaceLease.close(); }
+      throw workspaceOpenError(error);
     }
   }
 
@@ -932,7 +975,10 @@ export class Runtime {
         try { await this.harness.close(context); }
         finally { await this.automation?.closeAll(); }
       }
-    }).finally(() => this.metadata.close());
+    }).finally(() => {
+      try { this.metadata.close(); }
+      finally { this.workspaceLease.close(); }
+    });
     return this.closing;
   }
 }

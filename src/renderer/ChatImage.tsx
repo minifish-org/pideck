@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import type { ChatImage, Selection } from '../shared/api';
+import type { ChatImage, ImageInput, Selection } from '../shared/api';
+import { imageLoader } from '../ui/message-view';
 import { ImagePreview } from './ImagePreview';
 import { readableError } from './conversation';
 
@@ -9,15 +10,15 @@ export function imageSource(image: ChatImage) {
   return `data:${image.mimeType};base64,${image.data}`;
 }
 
-export function ImageBlock({ image, alt, thumbnail = false, selection }: {
-  image: ChatImage; alt: string; thumbnail?: boolean; selection?: Selection;
+export function ImageBlock({ image, alt, thumbnail = false, selection, load }: {
+  image: ChatImage; alt: string; thumbnail?: boolean; selection?: Selection; load?: () => Promise<ImageInput>;
 }) {
   const [preview, setPreview] = useState<string>();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string>();
   const generation = useRef(0);
   const source = imageSource(image);
-  const deferred = !source && image.ref && selection;
+  const deferred = !source && (load ?? imageLoader(window.pideck, selection, image));
   useEffect(() => {
     setLoading(false);
     setError(undefined);
@@ -29,11 +30,11 @@ export function ImageBlock({ image, alt, thumbnail = false, selection }: {
     if (loading) return;
     setError(undefined);
     if (source) { setPreview(source); return; }
-    if (!image.ref || !selection) return;
+    if (!deferred) return;
     const request = ++generation.current;
     setLoading(true);
     try {
-      const result = imageSource(await window.pideck.invoke('chat:image', { ...selection, ...image.ref }));
+      const result = imageSource(await deferred());
       if (request !== generation.current) return;
       if (!result) throw new Error('This image cannot be previewed.');
       setPreview(result);

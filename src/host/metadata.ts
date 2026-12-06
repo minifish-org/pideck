@@ -55,11 +55,16 @@ function presentSession(row: SessionRow): Session {
 export class Metadata {
   private readonly db: DatabaseSync;
 
-  constructor(path: string) {
+  constructor(path: string, exclusive = false) {
     this.db = new DatabaseSync(path);
     try {
+      // The terminal and older desktop builds share this file. Hold an actual
+      // SQLite lock before opening Durable, including when the other owner
+      // predates the separate workspace lease.
+      if (exclusive) this.db.exec("PRAGMA locking_mode = EXCLUSIVE");
+      this.db.exec("PRAGMA journal_mode = WAL");
+      if (exclusive) this.db.exec("BEGIN EXCLUSIVE; COMMIT");
       this.db.exec(`
-        PRAGMA journal_mode = WAL;
         PRAGMA foreign_keys = ON;
         PRAGMA secure_delete = ON;
 

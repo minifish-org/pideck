@@ -1,6 +1,6 @@
-import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from 'react';
-import type { DesktopNavigation, MenuAction, ModelCatalog, Project, Selection, Session, SessionBranch } from '../shared/api';
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
+import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from 'react';
+import type { DesktopNavigation, MenuAction, Project, Selection, Session, SessionBranch } from '../shared/api';
 import { Chat, EmptyScene } from './Chat';
 import { readableError } from './conversation';
 import { Icon } from './Icons';
@@ -9,21 +9,23 @@ import { SessionSearch } from './SessionSearch';
 import { SessionDetails } from './SessionDetails';
 import { NavigationMenu } from './NavigationMenu';
 import type { NavigationMenuTarget } from './NavigationMenu';
-import { sessionTree } from './session-tree';
+import { sessionRows } from '../ui/navigation';
 import { SettingsDialog } from './Settings';
 import { activityLabels, useSessionActivity } from './session-activity';
 import { useModalOpen } from './modal-visibility';
 import { WorkspaceDivider } from './WorkspaceDivider';
 import { NavigationDivider } from './NavigationDivider';
+import { DesktopWorkspaceLayout, desktopSidebarWidth } from './WorkspaceLayout';
 import { WorkspacePanelButtons } from './WorkspacePanelButtons';
-import { acceptStartedDraft, emptyDraft, newSessionDraft, readDrafts, hydrateDraftImages, readPreferences, retainKeys, saveDrafts, savePreferences, without } from './preferences';
+import { emptyDraft, newSessionDraft, readDrafts, hydrateDraftImages, readPreferences, retainKeys, saveDrafts, savePreferences, without } from './preferences';
 import type { Draft, ReadingPosition } from './preferences';
+import { createWorkspace } from '../ui/workspace';
 
 const ReviewPanel = lazy(() => import('./ReviewPanel').then(({ ReviewPanel }) => ({ default: ReviewPanel })));
 const TerminalPanel = lazy(() => import('./TerminalPanel').then(({ TerminalPanel }) => ({ default: TerminalPanel })));
 const splitWorkspaceWidth = 780;
 // Switch the project tree to a drawer before its 208px dock would displace chat.
-const compactNavigationQuery = `(max-width: ${splitWorkspaceWidth + 208}px)`;
+const compactNavigationQuery = `(max-width: ${splitWorkspaceWidth + desktopSidebarWidth}px)`;
 const activityIcons = { running: 'spinner', finished: 'check', attention: 'alert' } as const;
 
 type Removal = { projectId: string; sessionId?: string };
@@ -52,16 +54,14 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
   const isMac = api.platform === 'darwin';
   const modifier = isMac ? '⌘' : 'Ctrl+';
   const shift = isMac ? '⇧' : 'Shift+';
-  const [projects, setProjects] = useState<Project[]>();
-  const [{ models, savedConnectionsPending }, setModelCatalog] = useState<ModelCatalog>({ models: [], savedConnectionsPending: false });
-  const [preferences, setPreferences] = useState(readPreferences);
-  const savedAtStartup = useRef(preferences);
-  const [drafts, setDrafts] = useState(initialDrafts);
-  const draftsAtStartup = useRef(drafts);
+  const [workbench] = useState(() => createWorkspace(api, { preferences: readPreferences(), drafts: initialDrafts }));
+  const state = useSyncExternalStore(workbench.subscribe, workbench.getState);
+  const { projects, models, savedConnectionsPending, preferences, drafts, sessionLists,
+    projectsError, sessionErrors, modelsError, modelsReady, project, session, sessions, draftId, draft } = state;
+  const { setPreferences, loadSavedModels } = workbench.actions;
   // Persist migrated window-only editors before any passive lease request.
   const savedDrafts = useRef<typeof drafts>({});
-  const [sessionLists, setSessionLists] = useState<Record<string, Session[]>>({});
-  const sessionListGeneration = useRef(0);
+  const { removed } = workbench;
   const [projectExpansion, setProjectExpansion] = useState<Record<string, boolean>>({});
   const [focusedSession, setFocusedSession] = useState<Selection>();
   const [focusWorkspace, setFocusWorkspace] = useState<string>();
@@ -70,14 +70,8 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
   const [renaming, setRenaming] = useState<RenameTarget>();
   const removalInProgress = useRef<Removal | undefined>(undefined);
   const removalChecks = useRef(new Set<RemovalCheck>());
-  const removed = useRef({ projects: new Set<string>(), sessions: new Set<string>() });
   const [removalFocus, setRemovalFocus] = useState<Removal>();
-  const [projectsError, setProjectsError] = useState<string>();
   const [recoveringHost, setRecoveringHost] = useState(false);
-  const [sessionErrors, setSessionErrors] = useState<Record<string, string>>({});
-  const [modelsError, setModelsError] = useState<string>();
-  const [modelsReady, setModelsReady] = useState(false);
-  const modelRequest = useRef(0);
   const [reviewVersion, setReviewVersion] = useState(0);
   const [review, setReview] = useState<Review>();
   const [terminals, setTerminals] = useState<Record<string, boolean>>({});
@@ -101,7 +95,6 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
   const [modelsEpoch, refreshModels] = useState(0);
   const [opening, setOpening] = useState(false);
   const { navigation } = preferences;
-  const project = projects?.find(({ id }) => id === preferences.projectId) ?? projects?.[0];
   const projectId = project?.id;
   const drawerOpen = compactNavigation && drawerRequested && Boolean(project);
   const dockedNavigation = !compactNavigation && navigation && Boolean(project);
@@ -110,18 +103,11 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
   const sessionScope = projects?.filter(item => searching || item.id === projectId || item.id === removalBlock?.target.projectId
     || (showNavigation && isExpanded(item.id)))
     .map(({ id }) => id).join(',');
-  const sessions = projectId ? sessionLists[projectId] : undefined;
-  const selected = projectId ? preferences.sessions[projectId] : undefined;
-  const session = selected === newSessionDraft ? undefined : sessions?.find(({ id }) => id === selected) ?? sessions?.[0];
   const sessionId = session?.id;
-  const draftId = sessionId ?? newSessionDraft;
   const blockingBranches = removalBlock?.branches.map(branch => {
     const current = sessionLists[removalBlock.target.projectId]?.find(({ id }) => id === branch.id);
     return { id: branch.id, title: current?.title ?? branch.title, ready: Boolean(current) };
   }) ?? [];
-  const projectDrafts = projectId ? drafts[projectId] : undefined;
-  const pendingDraft = projectDrafts?.[newSessionDraft];
-  const hasNewDraft = Boolean(pendingDraft?.text.trim() || pendingDraft?.attachments.length);
   const removingProject = removing && removing.projectId === projectId && !removing.sessionId;
   const sessionsIssue = projectId ? sessionErrors[projectId] : undefined;
   const activeReview = review?.projectId === projectId ? review : undefined;
@@ -184,123 +170,23 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
     }
   }, [terminalOverlaysChat, toolsOverlay]);
 
+  useEffect(() => { void workbench.actions.refreshProjects(); }, [workbench, workspaceEpoch]);
+  useEffect(() => { void workbench.actions.refreshModels(); }, [workbench, workspaceEpoch, modelsEpoch]);
   useEffect(() => {
-    let active = true;
-    setProjectsError(undefined);
-    void api.invoke('project:list').then((result) => {
-      if (!active) return;
-      setProjects(() => result.filter(({ id }) => !removed.current.projects.has(id)));
-      const saved = savedAtStartup.current;
-      const available = new Set(result.map(({ id }) => id));
-      setSessionLists((current) => retainKeys(current, (id) => available.has(id)));
-      setProjectExpansion((current) => retainKeys(current, (id) => available.has(id)));
-      setDrafts((current) => retainKeys(current, (id) => !Object.hasOwn(draftsAtStartup.current, id) || available.has(id)));
-      setPreferences((current) => {
-        const projectId = current.projectId === saved.projectId && current.projectId && !available.has(current.projectId)
-          ? undefined : current.projectId;
-        let sessions = current.sessions;
-        for (const [id, sessionId] of Object.entries(saved.sessions)) {
-          if (!available.has(id) && sessions[id] === sessionId) sessions = without(sessions, id);
-        }
-        const reading = retainKeys(current.reading, (id) => !Object.hasOwn(saved.reading, id) || available.has(id));
-        const reviewPaths = retainKeys(current.reviewPaths, (id) => !Object.hasOwn(saved.reviewPaths, id) || available.has(id));
-        return projectId === current.projectId && sessions === current.sessions
-          && reading === current.reading && reviewPaths === current.reviewPaths
-          ? current : { ...current, projectId, sessions, reading, reviewPaths };
-      });
-    }).catch((cause) => { if (active) setProjectsError(readableError(cause)); });
-    return () => { active = false; };
-  }, [api, workspaceEpoch]);
-
+    if (sessionScope) void workbench.actions.refreshSessions(sessionScope.split(','));
+  }, [workbench, sessionScope, workspaceEpoch, sessionsEpoch]);
   useEffect(() => {
-    let active = true;
-    const request = ++modelRequest.current;
-    setModelsError(undefined);
-    void api.invoke('model:list').then((result) => {
-      if (active && request === modelRequest.current) { setModelCatalog(result); setModelsReady(true); }
-    }).catch((cause) => { if (active && request === modelRequest.current) setModelsError(readableError(cause)); });
-    return () => { active = false; };
-  }, [api, workspaceEpoch, modelsEpoch]);
-
-  const loadSavedModels = useCallback(async () => {
-    const request = ++modelRequest.current;
-    const result = await api.invoke('model:list', { useSaved: true });
-    if (request === modelRequest.current) {
-      setModelCatalog(result);
-      setModelsReady(true);
-      setModelsError(undefined);
-    }
-    return result.models;
-  }, [api]);
-
-  useEffect(() => {
-    if (!sessionScope) return;
-    let active = true;
-    const generation = sessionListGeneration.current;
-    setSessionErrors({});
-    for (const projectId of sessionScope.split(',')) void api.invoke('session:list', { projectId }).then((items) => {
-      if (!active || generation !== sessionListGeneration.current || removed.current.projects.has(projectId)) return;
-      setSessionLists((current) => removed.current.projects.has(projectId) ? current
-        : { ...current, [projectId]: items.filter(({ id }) => !removed.current.sessions.has(id)) });
-      const saved = savedAtStartup.current.sessions[projectId];
-      const available = new Set(items.map(({ id }) => id));
-      const startupDrafts = draftsAtStartup.current[projectId];
-      const pendingDraft = savedDrafts.current[projectId]?.[newSessionDraft];
-      const pending = pendingDraft?.attempt?.requestId ?? pendingDraft?.pendingRequestId;
-      const acceptedStart = pending && available.has(pending) && !removed.current.sessions.has(pending) ? pending : undefined;
-      if (startupDrafts || acceptedStart) setDrafts((current) => {
-        const next = acceptedStart ? acceptStartedDraft(current, projectId, acceptedStart) : current;
-        const project = next[projectId];
-        if (!project || !startupDrafts) return next;
-        const kept = retainKeys(project, (id) => id === newSessionDraft || !Object.hasOwn(startupDrafts, id) || available.has(id));
-        if (kept === project) return next;
-        return Object.keys(kept).length ? { ...next, [projectId]: kept } : without(next, projectId);
-      });
-      const savedReading = savedAtStartup.current.reading[projectId];
-      setPreferences((current) => {
-        const selected = current.sessions[projectId];
-        const sessions = acceptedStart && (selected === newSessionDraft || !selected)
-          ? { ...current.sessions, [projectId]: acceptedStart }
-          : saved && saved !== newSessionDraft && !available.has(saved) && selected === saved
-            ? without(current.sessions, projectId) : current.sessions;
-        const positions = current.reading[projectId];
-        const kept = savedReading && positions
-          ? retainKeys(positions, (id) => !Object.hasOwn(savedReading, id) || available.has(id)) : positions;
-        const reading = kept === positions ? current.reading
-          : kept && Object.keys(kept).length ? { ...current.reading, [projectId]: kept } : without(current.reading, projectId);
-        return sessions === current.sessions && reading === current.reading ? current : { ...current, sessions, reading };
-      });
-    }).catch((cause) => {
-      if (active && generation === sessionListGeneration.current && !removed.current.projects.has(projectId)) {
-        setSessionErrors((current) => ({ ...current, [projectId]: readableError(cause) }));
-      }
-    });
-    return () => { active = false; };
-  }, [api, sessionScope, workspaceEpoch, sessionsEpoch]);
+    if (projects) setProjectExpansion(current => retainKeys(current, id => projects.some(project => project.id === id)));
+  }, [projects]);
 
   useLayoutEffect(() => savePreferences(preferences), [preferences]);
   useLayoutEffect(() => {
     saveDrafts(savedDrafts.current, drafts, (projectId, draftId, cause) => {
-      setDrafts(current => {
-        const draft = current[projectId]?.[draftId];
-        if (!draft || draft.error) return current;
-        return { ...current, [projectId]: { ...current[projectId], [draftId]: { ...draft, error: readableError(cause) } } };
-      });
+      workbench.actions.updateDraft(projectId, draftId, draft => draft === emptyDraft || draft.error
+        ? draft : { ...draft, error: readableError(cause) });
     });
     savedDrafts.current = drafts;
-  }, [drafts]);
-
-  useLayoutEffect(() => {
-    if (!projectId) return;
-    setPreferences((current) => {
-      if (removed.current.projects.has(projectId) || (session && removed.current.sessions.has(session.id))) return current;
-      if (current.projectId === projectId && (!session || current.sessions[projectId] === session.id)) return current;
-      return {
-        ...current, projectId,
-        sessions: session ? { ...current.sessions, [projectId]: session.id } : current.sessions,
-      };
-    });
-  }, [projectId, session]);
+  }, [drafts, workbench]);
 
   useLayoutEffect(() => {
     if (focusedSession && focusedSession.projectId === projectId && focusedSession.sessionId === sessionId) {
@@ -355,8 +241,7 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
     setDrawerRequested(false);
   }
 
-  function selectProject(id: string) {
-    if (removed.current.projects.has(id)) return;
+  function prepareProjectView(id: string) {
     setProjectExpansion((current) => {
       if (projectId === id && current[id] !== false) return current;
       const previous = projectId && current[projectId] === undefined ? { [projectId]: true } : {};
@@ -365,26 +250,30 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
     if (projectId === id) return;
     setRenaming(undefined);
     setRemovalBlock(undefined);
-    setPreferences((current) => ({
-      ...current, projectId: id,
-      sessions: projectId && current.sessions[projectId] === newSessionDraft && !hasNewDraft && !pendingDraft?.sending
-        ? without(current.sessions, projectId) : current.sessions,
-    }));
     setFocusWorkspace(undefined);
     setFocusTerminal(undefined);
     setReview(undefined);
     setError(undefined);
   }
 
-  const selectSession = useCallback((projectId: string, id: string) => {
-    if (removed.current.projects.has(projectId) || removed.current.sessions.has(id)) return;
+  function selectProject(id: string) {
+    if (removed.projects.has(id)) return;
+    prepareProjectView(id);
+    workbench.actions.selectProject(id);
+  }
+
+  const prepareSessionView = useCallback((projectId: string, id: string) => {
     setRenaming(current => current?.source === 'titlebar' && current.sessionId !== id ? undefined : current);
-    setPreferences((current) => removed.current.projects.has(projectId) || removed.current.sessions.has(id) ? current
-      : { ...current, sessions: { ...current.sessions, [projectId]: id } });
     setReview((current) => current?.projectId === projectId && current.sessionId && current.sessionId !== id
       ? { projectId, visible: current.visible } : current);
     setError(undefined);
   }, []);
+
+  const selectSession = useCallback((projectId: string, id: string) => {
+    if (removed.projects.has(projectId) || removed.sessions.has(id)) return;
+    workbench.actions.selectSession(projectId, id);
+    prepareSessionView(projectId, id);
+  }, [workbench, removed, prepareSessionView]);
 
   const hideTerminal = useCallback((id: string) => {
     setTerminals((current) => current[id] ? { ...current, [id]: false } : current);
@@ -396,7 +285,7 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
   }
 
   const openReview = useCallback(({ path, patch, line }: { path?: string; patch?: string; line?: number }) => {
-    if (!projectId || !sessionId || removed.current.projects.has(projectId) || removed.current.sessions.has(sessionId)) return;
+    if (!projectId || !sessionId || removed.projects.has(projectId) || removed.sessions.has(sessionId)) return;
     reviewOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
     hideTerminal(projectId);
     setReview((current) => ({ projectId, visible: true, sessionId, path, patch, line, selection: (current?.selection ?? 0) + 1 }));
@@ -408,60 +297,32 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
   const refreshReview = useCallback(() => setReviewVersion((current) => current + 1), []);
 
   const rememberReadingPosition = useCallback((position: ReadingPosition | undefined) => {
-    if (!projectId || !sessionId) return;
-    setPreferences((current) => {
-      if (removed.current.projects.has(projectId) || removed.current.sessions.has(sessionId)) return current;
-      const positions = current.reading[projectId] ?? {};
-      const previous = positions[sessionId];
-      if (previous?.messageId === position?.messageId && previous?.offset === position?.offset) return current;
-      const next = position ? { ...positions, [sessionId]: position } : without(positions, sessionId);
-      return { ...current, reading: Object.keys(next).length
-        ? { ...current.reading, [projectId]: next } : without(current.reading, projectId) };
-    });
-  }, [projectId, sessionId]);
+    if (projectId && sessionId) workbench.actions.rememberReading(projectId, sessionId, position);
+  }, [projectId, sessionId, workbench]);
 
   const rememberReviewPath = useCallback((path: string | undefined) => {
     if (!projectId) return;
     setPreferences((current) => {
-      if (removed.current.projects.has(projectId) || current.reviewPaths[projectId] === path) return current;
+      if (removed.projects.has(projectId) || current.reviewPaths[projectId] === path) return current;
       return { ...current, reviewPaths: path
         ? { ...current.reviewPaths, [projectId]: path } : without(current.reviewPaths, projectId) };
     });
   }, [projectId]);
 
   const updateActiveDraft = useCallback((update: (draft: Draft) => Draft) => {
-    if (!projectId) return;
-    setDrafts((previous) => {
-      if (removed.current.projects.has(projectId) || removed.current.sessions.has(draftId)) return previous;
-      const projectDrafts = previous[projectId] ?? {};
-      const current = projectDrafts[draftId] ?? emptyDraft;
-      const next = update(current);
-      return next === current ? previous : { ...previous, [projectId]: { ...projectDrafts, [draftId]: next } };
-    });
-  }, [draftId, projectId]);
-
-  function saveProject(project: Project) {
-    setProjectsError(undefined);
-    setProjects((previous) => {
-      if (removed.current.projects.has(project.id)) return previous;
-      const projects = previous ?? [];
-      return projects.some(({ id }) => id === project.id)
-        ? projects.map((current) => current.id === project.id ? project : current)
-        : [project, ...projects];
-    });
-  }
+    if (projectId) workbench.actions.updateDraft(projectId, draftId, update);
+  }, [draftId, projectId, workbench]);
 
   useEffect(() => {
     let active = true;
     let received = 0;
     function navigate(target: DesktopNavigation | null) {
-      if (!active || !target || target.id <= received || removed.current.projects.has(target.project.id)
-        || (target.session && removed.current.sessions.has(target.session.id))) return;
+      if (!active || !target || target.id <= received || removed.projects.has(target.project.id)
+        || (target.session && removed.sessions.has(target.session.id))) return;
       received = target.id;
       const { project, session } = target;
-      setProjects(previous => [project, ...(previous ?? []).filter(item => item.id !== project.id)]);
-      if (session) setSessionLists(previous => ({ ...previous, [project.id]:
-        [session, ...(previous[project.id] ?? []).filter(item => item.id !== session.id)] }));
+      workbench.actions.recordProject(project, true);
+      if (session) workbench.actions.recordSession(session);
       setPreferences(current => ({ ...current, projectId: project.id,
         sessions: session ? { ...current.sessions, [project.id]: session.id } : current.sessions,
         reading: session && target.showResult ? { ...current.reading,
@@ -485,7 +346,7 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
     // cannot fall between the initial view and event subscription.
     void api.invoke('desktop:ready').then(navigate).catch(() => {});
     return () => { active = false; unsubscribe(); };
-  }, [api]);
+  }, [api, workbench, removed, setPreferences]);
 
   async function openProject() {
     if (opening) return;
@@ -493,7 +354,7 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
     try {
       const result = await api.invoke('project:open');
       if (result) {
-        saveProject(result);
+        workbench.actions.recordProject(result);
         selectProject(result.id);
         closeDrawer();
         revealConversation(result.id);
@@ -507,44 +368,32 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
   }
 
   function openSessionDraft(id = projectId) {
-    if (!id || removed.current.projects.has(id) || !projects?.some(project => project.id === id)
+    if (!id || removed.projects.has(id) || !projects?.some(project => project.id === id)
       || (removing?.projectId === id && !removing.sessionId)) return;
-    selectProject(id);
-    selectSession(id, newSessionDraft);
+    prepareProjectView(id);
+    workbench.actions.openDraft(id);
+    prepareSessionView(id, newSessionDraft);
     closeDrawer();
     revealConversation(id);
     setFocusWorkspace(id);
   }
 
   const attachStartedSession = useCallback((started: Session) => {
-    const { projectId, id } = started;
-    if (removed.current.projects.has(projectId) || removed.current.sessions.has(id)) return;
-    sessionListGeneration.current += 1;
-    setSessionLists((current) => ({ ...current, [projectId]: [started, ...(current[projectId] ?? []).filter((item) => item.id !== id)] }));
-    const draft = savedDrafts.current[projectId]?.[newSessionDraft];
-    if ((draft?.attempt?.requestId ?? draft?.pendingRequestId) === id) {
-      setDrafts((current) => acceptStartedDraft(current, projectId, id));
-      const active = selectionRef.current.projectId === projectId && !selectionRef.current.sessionId;
-      if (active) {
-        selectSession(projectId, id);
-        if (document.activeElement?.id === 'prompt') setFocusedSession({ projectId, sessionId: id });
-      } else {
-        setPreferences((current) => current.sessions[projectId] === newSessionDraft
-          ? { ...current, sessions: { ...current.sessions, [projectId]: id } } : current);
-      }
+    const active = workbench.actions.attachStartedSession(started);
+    if (active) {
+      prepareSessionView(started.projectId, started.id);
+      if (document.activeElement?.id === 'prompt') setFocusedSession({ projectId: started.projectId, sessionId: started.id });
     }
-    refreshSessions((current) => current + 1);
-  }, [selectSession]);
+    refreshSessions(current => current + 1);
+  }, [workbench, prepareSessionView]);
   const forkSession = useCallback(async (entryId: number) => {
     if (!projectId || !session || (removalInProgress.current?.projectId === projectId
       && (!removalInProgress.current.sessionId || removalInProgress.current.sessionId === session.id))) return;
     const forked = await api.invoke('chat:fork', { projectId, sessionId: session.id, entryId });
-    if (removed.current.projects.has(projectId)) return;
-    sessionListGeneration.current += 1;
-    setSessionLists((previous) => !removed.current.sessions.has(forked.id)
-      ? { ...previous, [projectId]: [forked, ...(previous[projectId] ?? []).filter(item => item.id !== forked.id)] } : previous);
+    if (removed.projects.has(projectId)) return;
+    workbench.actions.recordSession(forked);
     if (selectionRef.current.projectId === projectId && selectionRef.current.sessionId === session.id
-      && !removed.current.sessions.has(session.id) && !removed.current.sessions.has(forked.id)) {
+      && !removed.sessions.has(session.id) && !removed.sessions.has(forked.id)) {
       selectSession(projectId, forked.id);
       setFocusedSession({ projectId, sessionId: forked.id });
     }
@@ -565,13 +414,11 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
     if (!title) return;
     try {
       const updated = await api.invoke('session:rename', { projectId, sessionId, title });
-      if (removed.current.projects.has(projectId) || removed.current.sessions.has(sessionId)) return;
-      sessionListGeneration.current += 1;
-      setSessionLists(previous => previous[projectId]
-        ? { ...previous, [projectId]: previous[projectId].map(item => item.id === sessionId ? { ...item, ...updated } : item) } : previous);
+      if (removed.projects.has(projectId) || removed.sessions.has(sessionId)) return;
+      workbench.actions.recordSession(updated, false);
       refreshSessions(current => current + 1);
     } catch (cause) {
-      if (selectionRef.current.projectId === projectId && !removed.current.sessions.has(sessionId)) {
+      if (selectionRef.current.projectId === projectId && !removed.sessions.has(sessionId)) {
         setError(readableError(cause));
       }
     }
@@ -590,37 +437,12 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
         removalChecks.current.delete(check);
       }
     }
-    for (const id of removedIds) removed.current.sessions.add(id);
+    workbench.actions.forgetRemoval(projectId, sessionId, sessionIds);
     if (!sessionId) {
-      removed.current.projects.add(projectId);
-      setProjects((current) => current?.filter(({ id }) => id !== projectId));
-      setSessionErrors((current) => without(current, projectId));
       setProjectExpansion((current) => without(current, projectId));
       setTerminals((current) => without(current, projectId));
       setFocusTerminal((current) => current === projectId ? undefined : current);
     }
-    setSessionLists((current) => {
-      if (!current[projectId]) return current;
-      return sessionId ? { ...current, [projectId]: current[projectId].filter(({ id }) => !removedIds.has(id)) } : without(current, projectId);
-    });
-    setDrafts((current) => {
-      if (!sessionId) return without(current, projectId);
-      if (!current[projectId]) return current;
-      const remaining = Object.fromEntries(Object.entries(current[projectId]).filter(([id]) => !removedIds.has(id)));
-      return Object.keys(remaining).length ? { ...current, [projectId]: remaining } : without(current, projectId);
-    });
-    setPreferences((current) => {
-      const positions = current.reading[projectId];
-      const remaining = sessionId && positions ? retainKeys(positions, (id) => !removedIds.has(id)) : undefined;
-      return {
-        ...current,
-        projectId: !sessionId && current.projectId === projectId ? undefined : current.projectId,
-        sessions: !sessionId || removedIds.has(current.sessions[projectId]) ? without(current.sessions, projectId) : current.sessions,
-        reading: remaining && Object.keys(remaining).length
-          ? { ...current.reading, [projectId]: remaining } : without(current.reading, projectId),
-        reviewPaths: sessionId ? current.reviewPaths : without(current.reviewPaths, projectId),
-      };
-    });
     setReview((current) => current?.projectId === projectId
       && (!sessionId || (current.sessionId !== undefined && removedIds.has(current.sessionId))) ? undefined : current);
     setFocusedSession((current) => current?.projectId === projectId
@@ -628,7 +450,7 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
     if (document.activeElement === trigger || document.activeElement === document.body) {
       setRemovalFocus({ projectId, sessionId });
     }
-  }, []);
+  }, [workbench]);
 
   const checkRemoval = useCallback(async (check: RemovalCheck) => {
     const { target, trigger } = check;
@@ -896,7 +718,7 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
     onReview={toggleReview} onTerminal={toggleTerminal} />;
 
   return (
-    <div className={`app${isMac ? ' app--mac' : ''}${dockedNavigation ? ' app--nav' : ''}${drawerOpen ? ' app--drawer' : ''}${toolsDocked ? ' app--tools-docked' : ''}`} ref={app}>
+    <div className={`app${isMac ? ' app--mac' : ''}${dockedNavigation ? ' app--nav' : ''}${drawerOpen ? ' app--drawer' : ''}${toolsDocked ? ' app--tools-docked' : ''}`} ref={app} style={{ "--nav-default-width": `${desktopSidebarWidth}px` } as CSSProperties}>
       <header className="titlebar" onKeyDown={(event) => {
         if (drawerOpen && event.key === 'Escape') closeDrawer(true);
       }}>
@@ -924,7 +746,7 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
           {panelControls}
         </div>
       </header>
-      <div className="app-body">
+      <DesktopWorkspaceLayout navigation={<>
         {drawerOpen && <div className="navigation-scrim" aria-hidden="true" onClick={() => closeDrawer(true)} />}
         {project && showNavigation && (
           <aside className="navigation" id="workspace-navigation" ref={navigationPanel} aria-label="Workspace navigation"
@@ -990,9 +812,16 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
                       </button>
                     </div>
                     {expanded && <ul className="nav-children" id={branchId} aria-label={`${item.name} sessions`}>
-                      {branch && sessionTree(branch).map(({ session: chat, depth, hasChildren, parentId }) => {
+                      {branch && sessionRows(branch, active ? sessionId : undefined, chat => {
+                        selectProject(id);
+                        selectSession(id, chat.id);
+                        revealConversation(id);
+                        if (drawerOpen) {
+                          closeDrawer();
+                          setFocusedSession({ projectId: id, sessionId: chat.id });
+                        }
+                      }).map(({ session: chat, depth, hasChildren, parentId, button }) => {
                         const indent = Math.min(depth, 8) * 12;
-                        const current = active && chat.id === sessionId;
                         const draft = drafts[id]?.[chat.id];
                         const hasDraft = Boolean(draft?.text || draft?.attachments.length);
                         const activity = sessionActivity[chat.id];
@@ -1004,7 +833,7 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
                             ? <SessionName title={chat.title} onFinish={finishRename} />
                             : <button className="nav-row nav-session-row" id={`nav-session-${chat.id}`} type="button"
                               title={dockedNavigation ? `${chat.title} · Double-click or press F2 to rename` : chat.title}
-                              aria-current={current ? 'true' : undefined} aria-keyshortcuts="F2 ArrowLeft ArrowRight Delete Backspace ContextMenu Shift+F10"
+                              aria-current={button.selected ? 'true' : undefined} aria-keyshortcuts="F2 ArrowLeft ArrowRight Delete Backspace ContextMenu Shift+F10"
                               onContextMenu={event => navigationContext(event, { projectId: id, sessionId: chat.id }, chat.title)}
                               aria-description={[parentId && `Branch of ${branch.find(item => item.id === parentId)?.title}`, status].filter(Boolean).join(' · ') || undefined}
                               onKeyDown={(event) => {
@@ -1023,16 +852,8 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
                               }}
                               onDoubleClick={dockedNavigation && !removing
                                 ? () => setRenaming({ projectId: id, sessionId: chat.id, source: 'sidebar' }) : undefined}
-                              onClick={() => {
-                                selectProject(id);
-                                selectSession(id, chat.id);
-                                revealConversation(id);
-                                if (drawerOpen) {
-                                  closeDrawer();
-                                  setFocusedSession({ projectId: id, sessionId: chat.id });
-                                }
-                              }}>
-                              <span>{chat.title}</span>
+                              onClick={button.onPress}>
+                              <span>{button.label}</span>
                               {status && <span className="nav-session-status" data-activity={activity?.state} title={status} aria-hidden="true">
                                 <Icon name={activity ? activityIcons[activity.state] : 'edit'} width={14} height={14} />
                               </span>}
@@ -1060,7 +881,7 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
         <NavigationDivider sizingTarget={app} visible={dockedNavigation} preferred={preferences.navigationWidth}
           onResize={navigationWidth => setPreferences(current => current.navigationWidth === navigationWidth
             ? current : { ...current, navigationWidth })} />
-        <section className={`workspace${toolsDocked ? ' workspace--tools-docked' : ''}${toolsOverlay ? ' workspace--tools-overlay' : ''}`} aria-label="Workspace"
+      </>} conversation={<section className={`workspace${toolsDocked ? ' workspace--tools-docked' : ''}${toolsOverlay ? ' workspace--tools-overlay' : ''}`} aria-label="Workspace"
           ref={workspace} inert={drawerOpen}>
           {error && <div className="notice" id="workspace-notice" tabIndex={-1} role="alert"><Icon name="alert" /><span>{error}</span>
             <button className="icon-button" type="button" aria-label="Dismiss message" onClick={() => setError(undefined)}><Icon name="close" /></button>
@@ -1107,7 +928,7 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
                   ? <Chat key={`${project.id}/${draftId}/${resultNavigation}`} project={project} session={session} models={models}
                       modelsReady={modelsReady} modelsError={modelsError} defaultModel={preferences.model}
                       savedConnectionsPending={savedConnectionsPending} onLoadSavedModels={loadSavedModels}
-                      draft={projectDrafts?.[draftId] ?? emptyDraft} updateDraft={updateActiveDraft}
+                      draft={draft} updateDraft={updateActiveDraft}
                       activityReceipt={!toolsOverlay && !drawerOpen && !nativeModalOpen && sessionId ? sessionActivity[sessionId] : undefined}
                       readingPosition={session ? preferences.reading[project.id]?.[session.id] : undefined} onReadingPosition={rememberReadingPosition}
                       onModelChosen={(model) => setPreferences((current) => ({ ...current, model }))}
@@ -1140,8 +961,7 @@ function Desktop({ initialDrafts }: { initialDrafts: ReturnType<typeof readDraft
             </div>
           </div>
           <WorkspaceDivider workspace={workspace} sizingTarget={app} visible={toolsDocked} />
-        </section>
-      </div>
+        </section>} />
       {navigationMenu && <NavigationMenu target={navigationMenu} onClose={closeNavigationMenu}
         onDetails={navigationMenu.selection.sessionId ? () => showSessionDetails(navigationMenu) : undefined}
         onRemove={() => {

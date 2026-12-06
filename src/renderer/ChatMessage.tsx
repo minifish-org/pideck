@@ -1,5 +1,8 @@
 import { lazy, memo, Suspense, useEffect, useState } from 'react';
-import type { ChatBlock, ChatMessage, Project, Selection } from '../shared/api';
+import type { ChatMessage, Project, Selection } from '../shared/api';
+import { Message as SharedMessage } from '../ui/Message';
+import type { MessageDisclosure } from '../ui/message-view';
+import type { UiNode } from '../ui/jsx-runtime';
 import { Icon } from './Icons';
 import { ImageBlock } from './ChatImage';
 import { MessageFooter } from './MessageFooter';
@@ -9,13 +12,14 @@ import { readableError } from './conversation';
 const InlineDiff = lazy(() => import('./ReviewPanel').then(({ InlineDiff }) => ({ default: InlineDiff })));
 
 export type ReviewSelection = { path?: string; patch?: string; line?: number };
-type ToolBlock = Extract<ChatBlock, { type: 'tool' }>;
+type ToolBlock = Extract<MessageDisclosure, { type: 'tool' }>;
+type ImageNode = Extract<UiNode, { kind: 'image' }>;
 
-const toolLabels: Record<string, string> = { read: 'Read', write: 'Write', edit: 'Edit', bash: 'Shell' };
 const toolIcons = { read: 'eye', write: 'filePlus', edit: 'edit', bash: 'terminal' } as const;
 
-function ToolCard({ block, onReview, expanded, onExpand, onCancel, selection }: {
+function ToolCard({ block, images, onReview, expanded, onExpand, onCancel, selection }: {
   block: ToolBlock;
+  images: ImageNode[];
   onReview: (selection: ReviewSelection) => void;
   expanded?: boolean;
   onExpand: (id: string, expanded: boolean) => void;
@@ -24,20 +28,10 @@ function ToolCard({ block, onReview, expanded, onExpand, onCancel, selection }: 
 }) {
   const [cancellingTask, setCancellingTask] = useState<number>();
   const [cancelError, setCancelError] = useState<string>();
-  const command = block.arguments?.command;
-  const argPath = block.arguments?.path;
-  const path = block.path ?? (typeof argPath === 'string' ? argPath : undefined);
-  const target = typeof command === 'string' ? command : path;
-  const shell = block.name === 'bash';
+  const { path, target, shell, label, active, status, description, showReview, defaultOpen } = block.view;
   const knownTool = Object.hasOwn(toolIcons, block.name);
-  const label = toolLabels[block.name] ?? block.name;
-  const showReview = (block.name === 'edit' || block.name === 'write') && path && block.status === 'done';
-  const active = block.status === 'pending' || block.status === 'running';
   const cancelling = block.cancelling || cancellingTask === block.taskId && cancellingTask !== undefined;
-  const status = block.cancelled ? 'Cancelled' : block.status === 'error' ? 'Failed' : shell && block.status === 'done' ? 'Succeeded' : undefined;
-  const output = block.output?.trimEnd();
-  const shortOutput = output && output.length <= 420 && output.split('\n', 7).length <= 6;
-  const open = expanded ?? (Boolean(block.patch) || block.status === 'error' || (shell && Boolean(active || shortOutput)));
+  const open = expanded ?? defaultOpen;
   useEffect(() => {
     if (!active || cancellingTask !== block.taskId) setCancellingTask(undefined);
     setCancelError(undefined);
@@ -46,7 +40,7 @@ function ToolCard({ block, onReview, expanded, onExpand, onCancel, selection }: 
   return (
     <details className="tool-card" open={open} data-command-expanded={shell && expanded === true || undefined}>
       <summary title={target} aria-label={[label, target].filter(Boolean).join(' ')}
-        aria-description={active ? cancelling ? 'Cancelling' : block.status === 'running' ? 'Running' : 'Queued' : status} onClick={(event) => {
+        aria-description={active && cancelling ? 'Cancelling' : description} onClick={(event) => {
         event.preventDefault();
         const selection = shell && event.detail > 0 ? window.getSelection() : null;
         if (selection && !selection.isCollapsed && selection.containsNode(event.currentTarget, true)) return;
@@ -93,7 +87,7 @@ function ToolCard({ block, onReview, expanded, onExpand, onCancel, selection }: 
               {showReview && <button className="inline-action tool-review" type="button"
                 onClick={() => onReview({ path })}>Open in Changes <span aria-hidden="true">↗</span></button>}
             </>}
-        {block.images?.map((image, index) => <ImageBlock key={index} image={image} alt={`Output from ${block.name}`} selection={selection} />)}
+        {images.map(image => <ImageBlock key={image.key} {...image.props} selection={selection} />)}
       </div>
     </details>
   );
@@ -109,35 +103,37 @@ export const Message = memo(function Message({ message, project, selection, onRe
   onToolExpand: (id: string, expanded: boolean) => void;
   onCancelTool?: (taskId: number) => Promise<void>;
 }) {
-  if (message.role === 'assistant' && !message.blocks.length && !message.error) return null;
-  const author = message.role === 'user' ? 'You' : 'Pideck';
-  const toolOnly = message.role === 'assistant' && message.blocks.some(block => block.type === 'tool')
-    && message.blocks.every(block => block.type === 'tool' || block.type === 'thinking');
-  const entryId = message.entryId;
-  const readingEntry = entryId ?? /^(\d+):\d+$/.exec(message.id)?.[1];
+  const tree = SharedMessage({ message, selection, api: window.pideck, toolDisclosure, onToolExpand, onCancelTool });
+  if (!tree) return null;
+  const { view, body } = tree;
   return (
-    <article className={`chat-entry chat-entry--${message.role}`} aria-label={author} data-message-id={message.id} data-tools-only={toolOnly || undefined}
-      data-reading-entry={readingEntry}>
+    <article className={`chat-entry chat-entry--${view.role}`} aria-label={view.author} data-message-id={view.id}
+      data-tools-only={view.toolOnly || undefined} data-reading-entry={view.readingEntry}>
       <div className="message-content">
-        {message.blocks.map((block, index) => {
-          switch (block.type) {
+        {body.map(node => {
+          switch (node.kind) {
             case 'text':
-              return message.role === 'user'
-                ? <div key={index}>{block.text}</div>
-                : <MessageMarkdown key={index} text={block.text} project={project} selection={selection} entryId={entryId}
-                  streaming={message.id === 'live-assistant'} onReview={onReview} />;
-            case 'thinking':
-              return block.text && <details className="thinking" key={index}><summary>Thinking</summary><pre>{block.text}</pre></details>;
+              return <div key={node.key}>{node.props.children}</div>;
+            case 'markdown':
+              return <MessageMarkdown key={node.key} text={node.props.value} project={project} selection={selection} entryId={view.entryId}
+                streaming={view.streaming} onReview={onReview} />;
             case 'image':
-              return <ImageBlock image={block} alt="Attached image" key={index} selection={selection} />;
-            case 'tool':
-              return <ToolCard block={block} onReview={onReview} key={block.id}
+              return <ImageBlock key={node.key} {...node.props} selection={selection} />;
+            case 'column': {
+              const block = node.props.messageBlock;
+              if (!block) return null;
+              if (block.type === 'thinking') {
+                return <details className="thinking" key={node.key}><summary>Thinking</summary><pre>{block.text}</pre></details>;
+              }
+              const images = node.props.children.filter(child => child.kind === 'image');
+              return <ToolCard block={block} images={images} onReview={onReview} key={node.key}
                 expanded={toolDisclosure.get(block.id)} onExpand={onToolExpand} onCancel={onCancelTool} selection={selection} />;
+            }
           }
         })}
-        {message.error && <div className="dialog-error">{message.error}</div>}
+        {view.error && <div className="dialog-error">{view.error}</div>}
       </div>
-      {(message.role === 'user' || message.completed) && <MessageFooter message={message} onFork={onFork} toolOnly={toolOnly} />}
+      {view.footer && <MessageFooter message={message} onFork={onFork} toolOnly={view.toolOnly} />}
     </article>
   );
 });

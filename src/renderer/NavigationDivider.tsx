@@ -1,4 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState, type RefObject } from 'react';
+import { desktopSidebarWidth } from './WorkspaceLayout';
 import './workspace-divider.css';
 import './navigation-divider.css';
 
@@ -13,7 +14,7 @@ export function NavigationDivider({ sizingTarget, visible, preferred, onResize }
   const drag = useRef<{ pointerId: number; coordinate: number; size: number } | undefined>(undefined);
   const min = 180;
   const max = Math.max(min, Math.min(400, available - 780));
-  const automatic = Math.max(208, Math.min(240, available * .19));
+  const automatic = Math.max(desktopSidebarWidth, Math.min(240, available * .19));
   const clamp = (width: number) => Math.min(max, Math.max(min, width));
   const size = clamp(preferred ?? automatic);
 

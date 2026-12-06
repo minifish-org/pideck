@@ -1,6 +1,6 @@
 # Pideck
 
-Pideck is an experimental desktop coding agent for backend and frontend work. Build it with Electron, React, and TypeScript. Make the coding workflow reliable from inspecting a project to editing, reviewing, and verifying changes.
+Pideck is a local coding agent for backend and frontend work. Use TypeScript with a shared JSX UI, React DOM in Electron, and Vercel TUI in the terminal. Make the coding workflow reliable from inspecting a project to editing, reviewing, and verifying changes.
 
 > Keep the core minimal. Let every component reach its full potential.
 
@@ -13,7 +13,7 @@ Pideck is an experimental desktop coding agent for backend and frontend work. Bu
 ## Runtime and process boundaries
 
 - Use upstream `@earendil-works/pi-durable` for the agent loop, conversation state, task recovery, cancellation, and compaction. Use `@earendil-works/pi-ai` for model access, streaming, and supported thinking controls. Keep these upstream semantics intact. Use Durable's built-in `CodingTools` with `read`, `write`, `edit`, and `bash`. [Pi Durable](https://github.com/earendil-works/pi/blob/main/packages/durable/README.md)
-- Electron main owns windows, validates IPC, and manages trusted host lifecycles. Run Durable, SQLite, filesystem operations, shell execution, and `node-pty` in the trusted host, outside the renderer. Keep blocking work off the main event loop.
+- Electron main owns windows, validates IPC, and manages trusted host lifecycles. Run Durable, SQLite, filesystem operations, shell execution, and `node-pty` in the trusted host, outside the renderer. Keep blocking work off the Electron main event loop. The terminal entry owns its local trusted runtime directly. Use one runtime per workspace data directory and keep both entries on the same Pi Durable store and command semantics.
 - Preload exposes narrow, typed commands and subscriptions through `contextBridge`. The React renderer renders views and sends user intents. Give it no Node.js, direct filesystem or process access, or raw IPC. Validate sender, payload, and project or session ownership for each privileged operation.
 
 ## Projects and sessions

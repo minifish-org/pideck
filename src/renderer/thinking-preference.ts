@@ -14,7 +14,4 @@ export function saveProjectThinking(projectId: string, level: Thinking): void {
   try { localStorage.setItem(key(projectId), level); } catch { /* Preferences are optional. */ }
 }
 
-export function defaultThinking(supported: readonly Thinking[], preferred?: Thinking): Thinking {
-  if (preferred && supported.includes(preferred)) return preferred;
-  return supported.includes('medium') ? 'medium' : supported.includes('off') ? 'off' : supported[0] ?? 'off';
-}
+export { defaultThinking } from '../ui/chat';

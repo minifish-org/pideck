@@ -1,21 +1,18 @@
-import type { DraftImage, Pideck, Thinking } from '../shared/api';
+import type { Pideck, Thinking } from '../shared/api';
+import { draftRequestId, emptyDraft, maxDraftLength, newSessionDraft } from '../ui/draft';
+import type { Attachment, Drafts, QueuedDraftEdit } from '../ui/draft';
 
-export type ReadingPosition = { messageId: string; entryId: number; offset: number };
+export { acceptStartedDraft, completeAttempt, emptyDraft, newSessionDraft, retainKeys, retainQueueEditText, without } from '../ui/draft';
+export type { Attachment, Draft, QueuedDraftEdit, SendAttempt } from '../ui/draft';
 
-type Preferences = {
-  projectId?: string;
-  sessions: Record<string, string>;
-  navigation: boolean;
-  navigationWidth?: number;
-  model?: string;
-  reading: Record<string, Record<string, ReadingPosition>>;
-  reviewPaths: Record<string, string>;
-};
+import { workspaceDefaults } from '../ui/workspace';
+import type { ReadingPosition, WorkspacePreferences as Preferences } from '../ui/workspace';
+
+export type { ReadingPosition } from '../ui/workspace';
 
 const preferenceKey = 'pideck.workspace.v1';
 const draftKey = 'pideck.draft.v1/';
 const identifier = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const maxDraftLength = 200000;
 
 function record(value: unknown): Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -29,7 +26,7 @@ function validPosition(value: unknown): value is ReadingPosition {
 }
 
 export function readPreferences(): Preferences {
-  const defaults: Preferences = { sessions: {}, navigation: true, reading: {}, reviewPaths: {} };
+  const defaults = workspaceDefaults();
   try {
     const value = JSON.parse(localStorage.getItem(preferenceKey) ?? 'null') as Partial<Preferences> | null;
     if (!value || typeof value !== 'object') return defaults;
@@ -62,66 +59,6 @@ export function savePreferences(value: Preferences) {
   } catch {
     // The workspace still works when local preferences are unavailable.
   }
-}
-
-export type Attachment = DraftImage;
-export type SendAttempt = { text: string; attachments: Attachment[]; requestId: string };
-export type QueuedDraftEdit = { id: number; token: string; text: string; original: string; hasImages: boolean; loading?: true };
-
-export type Draft = {
-  text: string;
-  attachments: Attachment[];
-  attachmentsKey?: string;
-  imagesUnavailable?: true;
-  pendingRequestId?: string;
-  model?: string;
-  thinking?: Thinking;
-  attempt?: SendAttempt;
-  sending?: boolean;
-  reading?: boolean;
-  error?: string;
-  queueEdit?: QueuedDraftEdit;
-};
-
-export const emptyDraft: Draft = { text: '', attachments: [] };
-export const newSessionDraft = 'draft';
-
-type Drafts = Record<string, Record<string, Draft>>;
-
-// A stopped run or an expired editor can leave unsaved text. Keep it in the
-// ordinary message box instead of introducing another list of drafts.
-export function retainQueueEditText(draft: Draft): Draft {
-  const edit = draft.queueEdit;
-  if (!edit) return draft;
-  const next = { ...draft, queueEdit: undefined, error: undefined };
-  if (edit.text === edit.original || !edit.text.trim()) return next;
-  return { ...next, text: draft.text === edit.text ? draft.text : [draft.text, edit.text].filter(Boolean).join('\n\n'), pendingRequestId: undefined };
-}
-
-export function completeAttempt(draft: Draft, attempt: SendAttempt): Draft {
-  if (draft.attempt?.requestId !== attempt.requestId) return draft;
-  return {
-    ...draft,
-    text: draft.text === attempt.text ? '' : draft.text,
-    attachments: draft.attachments === attempt.attachments ? [] : draft.attachments,
-    attempt: undefined,
-    pendingRequestId: undefined,
-    sending: false,
-    error: undefined,
-  };
-}
-
-export function acceptStartedDraft(drafts: Drafts, projectId: string, sessionId: string): Drafts {
-  const project = drafts[projectId];
-  const draft = project?.[newSessionDraft];
-  if (!draft || (draft.attempt?.requestId ?? draft.pendingRequestId) !== sessionId) return drafts;
-  const remaining = without(project, newSessionDraft);
-  if (draft.attempt) {
-    const next = completeAttempt(draft, draft.attempt);
-    // Text typed during the first send is the new session's next draft.
-    if (next.text || next.attachments.length) remaining[sessionId] = next;
-  }
-  return Object.keys(remaining).length ? { ...drafts, [projectId]: remaining } : without(drafts, projectId);
 }
 
 function readQueueEdit(value: unknown): QueuedDraftEdit | undefined {
@@ -187,11 +124,6 @@ export function readDrafts(): Drafts {
     // The workspace still works when local preferences are unavailable.
   }
   return drafts;
-}
-
-function draftRequestId(draft?: Draft): string | undefined {
-  return draft?.attempt && draft.attempt.text === draft.text && draft.attempt.attachments === draft.attachments
-    ? draft.attempt.requestId : draft?.pendingRequestId;
 }
 
 // Immutable image snapshots live in the trusted host, not browser storage.
@@ -291,17 +223,4 @@ export function saveDrafts(previous: Drafts, current: Drafts,
       }
     }
   }
-}
-
-export function retainKeys<T>(items: Record<string, T>, retain: (key: string) => boolean): Record<string, T> {
-  const entries = Object.entries(items);
-  const kept = entries.filter(([key]) => retain(key));
-  return entries.length === kept.length ? items : Object.fromEntries(kept);
-}
-
-export function without<T>(items: Record<string, T>, key: string): Record<string, T> {
-  if (!Object.hasOwn(items, key)) return items;
-  const remaining = { ...items };
-  delete remaining[key];
-  return remaining;
 }
