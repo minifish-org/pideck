@@ -36,7 +36,7 @@ export function distributionPathIssues(entries) {
       issues.push({ path, reason: "Repository, credential or runtime cache directory must not be distributed." });
     } else if (/^\.env(?:\.|$)/i.test(name) || (!directory && (
       /^\.(?:npmrc|netrc)$/i.test(name)
-      || /^(?:provider-credentials(?:\.tmp)?|provider-keys\.json|credentials\.json|auth\.json|id_rsa|id_ed25519|Cookies|History|Local State|Login Data|Web Data|Preferences|Secure Preferences|DevToolsActivePort)$/i.test(name)
+      || /^(?:provider-credentials(?:\.json)?(?:\.(?:[a-f0-9-]+\.)?tmp)?|provider-keys\.json|credentials\.json|auth\.json|id_rsa|id_ed25519|Cookies|History|Local State|Login Data|Web Data|Preferences|Secure Preferences|DevToolsActivePort)$/i.test(name)
       || /\.(?:sqlite(?:3)?|db)(?:-(?:wal|shm|journal))?$|\.(?:p12|pfx|key|pem)$/i.test(name)))) {
       issues.push({ path, reason: "Potential credential, private certificate, database or browser user-data file." });
     } else if (!parts.includes("node_modules") && parts.some(part => /^(?:user-data|userData|browser-data|browser-cache|browser-profiles|profiles?|Profile \d+|conversations|tool-output)$/i.test(part))) {

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { AuthEvent, AuthPrompt as NativePrompt, CredentialStore } from "@earendil-works/pi-ai";
 import type { Models } from "@earendil-works/pi-ai/models";
 import type { AuthLink, AuthMethod, AuthNotice, AuthPrompt, HostEvent, ModelProvider } from "../shared/api";
+import { CredentialWorktreeError } from "./credentials-file.js";
 
 type Flow = {
   id: string;
@@ -58,9 +59,10 @@ export class AuthFlows {
           type: "info", message: "Signed in. Use Refresh catalog to retry loading the models.",
         });
       }
-    } catch {
+    } catch (error) {
       if (signal.aborted) throw new Error("Provider setup was cancelled.");
-      throw new Error("Provider setup failed. Check the sign-in details and that your system credential store is available.");
+      if (error instanceof Error && error.cause instanceof CredentialWorktreeError) throw error.cause;
+      throw new Error("Provider setup failed. Check the sign-in details and that Pideck can write its local credential file.");
     } finally {
       flow.controller.abort();
       if (this.active.get(owner) === flow) this.active.delete(owner);

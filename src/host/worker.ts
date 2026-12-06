@@ -1,7 +1,6 @@
 import { diffRevisions, type JsonValue } from "@earendil-works/chord/delta";
-import type { Credential } from "@earendil-works/pi-ai";
 import { AuthFlows } from "./auth-flows";
-import { PersistentCredentials } from "./credential-store";
+import { openWorkspaceCredentials } from "./credentials-file";
 import { join } from "node:path";
 import { Runtime, shutdownDrainBudgetMs } from "./runtime";
 import type { ChatWatch } from "./chat-watch";
@@ -24,11 +23,8 @@ let removing: RemovalTarget | undefined;
 const closedOwners = new Set<number>();
 const watches = new Map<number, Map<string, Selection & { watch?: ChatWatch }>>();
 const activityWatches = new Map<number, { id: string; dispose: () => void }>();
-const credentialWrites = new Map<number, PromiseWithResolvers<void>>();
-let credentialRead: { id: number; result: PromiseWithResolvers<Record<string, Credential>> } | undefined;
 const reviews = new Map<string, Set<{ owner: number; requestId?: string; sessionId?: string; controller: AbortController; pending: Promise<unknown> }>>();
 const reviewWatches = new Map<number, { projectId: string; subscriptionId: string; controller: AbortController }>();
-let nextCredentialRequest = 0;
 
 function send(message: FromHost) {
   port!.postMessage(message);
@@ -356,29 +352,22 @@ async function handle(request: HostRequest): Promise<unknown> {
   }
 }
 
+async function openWorkspace(data: Extract<ToHost, { type: "start" }>) {
+  const opened = await Runtime.open(data.dataDir, {}, undefined, () => openWorkspaceCredentials(data.dataDir), () => process.exit(1),
+    data.lifetimeId, data.closedWindows, data.automationDirectory
+      ? { resourcesDirectory: data.automationDirectory, stateDirectory: join(data.dataDir, "automation") } : undefined,
+    data.appVersion);
+  if (!closing) auth = new AuthFlows(opened.models, opened.credentials, emit, () => opened.deviceId());
+  return opened;
+}
+
 port.on("message", ({ data }: { data: ToHost }) => {
   if (data.type === "start" && !starting) {
     starting = true;
-    const credentials = new PersistentCredentials({}, (provider, credential) => {
-      const id = ++nextCredentialRequest;
-      const write = Promise.withResolvers<void>();
-      credentialWrites.set(id, write);
-      send({ type: "credential:write", id, provider, credential });
-      return write.promise;
-    }, data.hasSavedCredentials ? () => {
-      const id = ++nextCredentialRequest;
-      const result = Promise.withResolvers<Record<string, Credential>>();
-      credentialRead = { id, result };
-      send({ type: "credential:read", id });
-      return result.promise;
-    } : undefined);
-    opening = Runtime.open(data.dataDir, {}, undefined, credentials, () => process.exit(1), data.lifetimeId, data.closedWindows,
-      data.automationDirectory ? { resourcesDirectory: data.automationDirectory, stateDirectory: join(data.dataDir, "automation") } : undefined,
-      data.appVersion);
+    opening = openWorkspace(data);
     void opening.then(opened => {
       runtime = opened;
       if (closing) return;
-      auth = new AuthFlows(opened.models, credentials, emit, () => opened.deviceId());
       // Native completion reminders outlive renderer subscriptions and windows.
       let baseline = true;
       let notifications = Promise.resolve();
@@ -397,17 +386,6 @@ port.on("message", ({ data }: { data: ToHost }) => {
     }, error => {
       if (!closing) send({ type: "fatal", error: messageOf(error) });
     });
-  } else if (data.type === "credential:snapshot") {
-    if (credentialRead?.id !== data.id) return;
-    const { result } = credentialRead;
-    credentialRead = undefined;
-    if ("error" in data) result.reject(new Error(data.error));
-    else result.resolve(data.credentials);
-  } else if (data.type === "credential:result") {
-    const write = credentialWrites.get(data.id);
-    credentialWrites.delete(data.id);
-    if (data.error) write?.reject(new Error(data.error));
-    else write?.resolve();
   } else if (data.type === "request") {
     void handle(data).then(
       value => send({ type: "result", id: data.id, value }),

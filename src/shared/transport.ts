@@ -1,5 +1,4 @@
 import type { Command, Commands, HostEvent, Project, RemovalBlocked, RemovalResult, SessionActivity } from "./api";
-import type { Credential } from "@earendil-works/pi-ai";
 
 export const invokeChannel = "pideck:invoke";
 export const eventChannel = "pideck:event";
@@ -52,10 +51,8 @@ export type HostRequest = {
   [C in HostCommand]: { type: "request"; id: number; owner: number; windowId?: number; command: C; payload: HostInput[C] }
 }[HostCommand];
 export type ToHost =
-  | { type: "start"; dataDir: string; appVersion: string; hasSavedCredentials: boolean; lifetimeId: string;
+  | { type: "start"; dataDir: string; appVersion: string; lifetimeId: string;
       closedWindows?: readonly number[]; automationDirectory?: string }
-  | ({ type: "credential:snapshot"; id: number } & ({ credentials: Record<string, Credential> } | { error: string }))
-  | { type: "credential:result"; id: number; error?: string }
   | { type: "shutdown" }
   | { type: "shutdown:exit" }
   | HostRequest;
@@ -65,6 +62,4 @@ export type FromHost =
   | { type: "fatal"; error: string }
   | { type: "shutdown:complete"; error?: string }
   | { type: "result"; id: number; value?: unknown; error?: string }
-  | { type: "credential:read"; id: number }
-  | { type: "credential:write"; id: number; provider: string; credential: Credential | null }
   | { type: "event"; owner: number; event: HostEvent };

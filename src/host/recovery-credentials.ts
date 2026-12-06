@@ -6,7 +6,7 @@ import {
 } from "@earendil-works/pi-durable";
 import { QueueEditDoc } from "./queued-input.js";
 
-export async function requireRecoveryCredentials(harness: Harness, models: Models, unlock?: () => Promise<void>) {
+export async function requireRecoveryCredentials(harness: Harness, models: Models, unlock?: () => Promise<void> | undefined) {
   const context = BACKGROUND_CONTEXT;
   const { tasks, submissions } = await harness.inspect(context);
   const conversations = new Set<ConversationId>();
@@ -48,7 +48,7 @@ export async function requireRecoveryCredentials(harness: Harness, models: Model
     addModel(agent.model);
   }
 
-  // An operating-system credential prompt can outlast a provider check.
+  // Load the local credentials before starting the provider availability timeouts.
   if (required.size) await unlock?.();
   const unavailable = (await Promise.all(Array.from(required, async ([provider, ids]) => {
     const available = await models.getAvailableOfType("chat", provider, { signal: AbortSignal.timeout(2_500) }).catch(() => []);

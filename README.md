@@ -63,7 +63,11 @@ Links in replies open project files in **Changes** and web pages in your browser
 
 Choose **View → Appearance → Follow System, Light, or Dark** to change the whole app’s appearance, including terminals, diffs, menus, and dialogs. Pideck remembers the choice. Existing profiles keep Dark until you choose otherwise; new profiles follow the system. Switching appearance keeps running shells, terminal output, and the selected diff, layout, and scroll position.
 
-Provider credentials are encrypted through the operating system’s credential store. Pideck loads saved credentials on demand when choosing, managing, or using a saved connection. A saved connection that fails its availability check can still be changed or removed. Failed runs retain a bounded, redacted provider diagnostic when available. Supported provider environment variables are available to pi-ai in the trusted workspace process. Pideck excludes them from tool, review, and terminal subprocess environments. On Linux, saving credentials requires a system secret store.
+Pideck saves API keys and sign-ins entered under **Model providers** in `provider-credentials.json` in the profile. The desktop and terminal read the same file on demand. Pideck manages the file independently of the operating system credential store and Pi CLI. On macOS and Linux the file is owned by the current user with mode `0600`. On Windows it relies on the user profile’s access controls. The file contains plaintext credentials, so protect it and its backups as you would the keys themselves. Keep custom profiles outside Git working trees, or make sure Git ignores `provider-credentials.json` and its temporary files before saving credentials there.
+
+If you used a version with an encrypted credential store, reconnect each provider once in the desktop app. Pideck leaves the old encrypted files in place and uses the new file for saved connections. If an interrupted run reports a missing connection after upgrade, reconnect its provider and use **Continue**.
+
+A saved connection that fails its availability check can still be changed or removed. Failed runs retain a bounded, redacted provider diagnostic when available. Supported provider environment variables are available to pi-ai in the trusted workspace process. Pideck excludes them from tool, review, and terminal subprocess environments.
 
 ## Run in a terminal
 
@@ -76,7 +80,7 @@ npm run start:tui -- /path/to/project
 
 The first launch prompts before adding a folder that the agent can execute commands in. Pass `--trust` to grant that permission explicitly. With no folder argument, the terminal opens a saved project. Use `--session <id>` or `--model <provider/id>` to start at a specific conversation or model.
 
-Manage model connections under **Model providers** in the desktop app. When the terminal opens that same profile, it can use its saved API keys and OAuth connections through the matching Electron app in terminal mode. The system credential store may ask to unlock. A source checkout uses its own Electron by default. If the profile was created by a separately installed app, set `PIDECK_DESKTOP_PATH` to that app's absolute path (for example, `/Applications/Pideck.app` on macOS). On Windows and Linux, the override points to the executable of an unpacked desktop build. Use `--env-only` to supply Pi AI provider environment variables, such as `DEEPSEEK_API_KEY`, without opening the saved vault.
+Manage model connections under **Model providers** in the desktop app. When the terminal opens that same profile, it uses its saved API keys and OAuth connections directly. Use `--env-only` to supply pi-ai provider environment variables, such as `DEEPSEEK_API_KEY`, without reading the saved credentials file.
 
 Both clients use the same local project and conversation stores by default. Only one client can own a data directory at a time. Quit the other client before reopening that directory, or give the terminal a separate profile with `--data-dir /path/to/profile`. TUI also locks the metadata database used by older Electron builds. If interrupted work needs a provider the terminal cannot access, reopen the profile with the matching desktop app or supply the required connection in the terminal environment. The interrupted work stays recoverable.
 
@@ -90,7 +94,7 @@ Click a tool's **[+]** to open its log and **[−]** to close it. Use the mouse 
 
 Pideck sends your prompts, attached images, relevant conversation context, and tool results through the model connection you select. Tool results can include source code and command output. Retention and use of those requests are governed by that provider; selecting a local endpoint keeps inference on that endpoint. Browser verification visits the project's URLs and any other URLs requested by the task. Checking for updates makes an anonymous request to GitHub. Pideck does not include a separate product analytics or crash-reporting service.
 
-Conversations, queued work, tool output, drafts, browser session state, and interface preferences are stored locally. Provider credentials are encrypted separately; ordinary chat, code, tool output, drafts, and browser data do **not** have application-level encryption. Protect the computer and its backups accordingly. The default application data directories are:
+Conversations, queued work, tool output, drafts, browser session state, interface preferences, and saved model connections are stored locally. These files have no application-level encryption. Protect the computer and its backups accordingly. The default application data directories are:
 
 | Platform | Directory |
 | --- | --- |
@@ -100,13 +104,11 @@ Conversations, queued work, tool output, drafts, browser session state, and inte
 
 An explicit `--user-data-dir` changes that location. `workspace.sqlite` stores project/session metadata and shared drafts, including attachments. `conversations.sqlite` stores Durable state, and `tool-output/` stores larger tool results. On upgrade, open both clients in turn before resuming edits if you previously used both. Each imports its legacy drafts on first launch. If a shared draft has already been edited or cleared, it takes precedence over a later legacy import. The original desktop records stay in browser storage, and the terminal saves its original records in `terminal-ui.json.legacy-drafts`. View preferences stay in desktop local storage or the terminal's `terminal-ui.json`. Isolated Playwright profiles and screenshots are kept under `automation/`. Temporary browser sockets may also exist in the operating system's temporary directory. These profiles are separate from your normal browser profile, but pages and browser state can still contain private information.
 
-Use **Remove** in Pideck to remove a session or project and its associated saved work; project files are kept. Provider connections are managed separately under **Model providers**. Uninstalling the application does not remove its data directory, backups, operating-system credential-store entries, or data already sent to a provider. To discard an entire local profile, quit Pideck before deleting its data directory. This also loses its remaining conversations, drafts, settings, and saved connection file; deletion is not a promise of forensic erasure or backup removal.
+Use **Remove** in Pideck to remove a session or project and its associated saved work; project files are kept. Provider connections are managed separately under **Model providers**. The data directory, backups, and data already sent to a provider survive uninstalling the application. To discard an entire local profile, quit Pideck before deleting its data directory. This also loses its remaining conversations, drafts, settings, and saved connection file; deletion is not a promise of forensic erasure or backup removal.
 
-Keep screenshots, browser storage, logs, `.env` files, and exported conversations out of public bug reports and source commits. See [SECURITY.md](SECURITY.md) for reporting sensitive issues.
+Keep screenshots, browser storage, logs, `.env` files, `provider-credentials.json`, and exported conversations out of public bug reports and source commits. See [SECURITY.md](SECURITY.md) for reporting sensitive issues.
 
-## Browser tools and credentials
-
-On macOS, **Always Allow** in a Keychain access prompt remembers access for that Pideck application to that item; it does not authorize other applications. A local ad-hoc rebuild can change the application's signing identity and require approval again. Changing the packaging configuration does not itself remove prompts for an existing Keychain item.
+## Browser tools
 
 Packaged Pideck includes a fixed standalone Node.js runtime with npm and npx, the complete Playwright CLI, and its matching browser installer. It does not redistribute Chrome for Testing or FFmpeg. At first use, the installer obtains these directly from the upstream service into Pideck's application-data cache; those upstream terms apply. Preparation needs an internet connection and may take time. The browser tool then uses that matching installation rather than a system Node installation or your normal browser cache. Exact versions and resource paths are recorded in `resources/automation/manifest.json` (inside `Contents/Resources/` on macOS), with the bundled tools' licenses and notices alongside the resources. [Browser distribution](docs/BROWSER_DISTRIBUTION.md) records the redistribution boundary and compatibility checks. Each conversation's browser data is separate from your normal browser profile. Playwright CLI remains available through the agent's existing `bash` tool, including its normal headed/headless browser, screenshot, snapshot, tracing, and scripting capabilities.
 
@@ -145,6 +147,7 @@ npm run verify:terminal
 npm run package
 npm run check:distribution -- --report output/playwright/distribution.json
 npm run smoke:packaged
+npm run smoke:credentials # macOS: packaged GUI and terminal credential reuse after restart
 npm run smoke:reliability # macOS: renderer crash recovery and safe native shell recycling
 ```
 
@@ -169,9 +172,9 @@ The frontend check starts Vite from Durable’s `bash` tool, drives an isolated 
 
 Run `node scripts/smoke-native.mjs` on macOS after packaging for windowless work, terminal/server survival and reattachment, native folder entry, window titles, quit confirmation, and wake-event resynchronization. This check uses a disposable profile and intercepts notification delivery and Dock calls: its screenshots and adapter assertions do not prove an OS banner, notification authorization, an actual Notification Center click, or hardware sleep/wake. Check those separately with the packaged app and an authorized system notification setting. Native notifications are optional and never block coding if authorization is denied.
 
-On macOS, packaging lets electron-builder select an available signing certificate and respects explicit signing configuration and supported `CSC_*` inputs. With no signing configuration and no usable macOS application identity, the local packaging script explicitly selects ad-hoc signing, including on Apple Silicon; electron-builder 26.18 does not provide that fallback itself. It uses the pinned builder's identity filtering, so an iOS-only certificate does not suppress the fallback. A failed identity lookup stops packaging. An ad-hoc development bundle is not a Developer ID signed or notarized release. Rebuilding it may require a new Keychain approval; reuse the same bundle when checking whether **Always Allow** persists across launches.
+On macOS, packaging lets electron-builder select an available signing certificate and respects explicit signing configuration and supported `CSC_*` inputs. With no signing configuration and no usable macOS application identity, the local packaging script explicitly selects ad-hoc signing, including on Apple Silicon; electron-builder 26.18 does not provide that fallback itself. It uses the pinned builder's identity filtering, so an iOS-only certificate does not suppress the fallback. A failed identity lookup stops packaging. An ad-hoc development bundle is not a Developer ID signed or notarized release.
 
-For an opt-in macOS Keychain acceptance check, run `npm run smoke:credentials -- --allow-system-keychain`. It uses the actual packaged Pideck identity with a disposable profile and a dummy key. A person must handle any native authorization and observe each of three complete quit/relaunch cycles; the check verifies real decryption, not a cached or mocked credential. It never removes the shared Keychain item. Follow the printed commands and finish with `cleanup` to remove the disposable profile.
+On macOS, `npm run smoke:credentials` uses the packaged desktop app, the built terminal client, and tmux. It enters a dummy key through the desktop form in a disposable profile, checks the file owner and mode, and verifies that both clients can send authenticated requests to a local fixture after restarting. Use `-- --app /path/to/Pideck.app` to test a different package output directory.
 
 ## License and source
 

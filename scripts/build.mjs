@@ -1,9 +1,6 @@
 import { build } from "esbuild";
-import { rm, writeFile } from "node:fs/promises";
 import { prepareLicenses } from "./licenses.mjs";
 
-const terminalMarker = "dist/tui/terminal-cli-v1";
-await rm(terminalMarker, { force: true });
 const builds = [
   build({
     entryPoints: { "main/index": "src/main/index.ts", "host/worker": "src/host/worker.ts" },
@@ -50,6 +47,5 @@ if (supportsTerminal) {
 }
 
 await Promise.all(builds);
-if (supportsTerminal) await writeFile(terminalMarker, "Pideck terminal entry 1\n");
 
 await prepareLicenses();

@@ -84,14 +84,13 @@
     "afterPack": "scripts/publish-assets.mjs",
     "files": [
       "dist/**/*",
+      "!dist/tui/**/*",
+      "!dist/**/provider-credentials*",
+      "!dist/**/provider-keys.json",
       "package.json",
       "LICENSE"
     ],
     "extraResources": [
-      {
-        "from": "dist/tui/terminal-cli-v1",
-        "to": "terminal-cli-v1"
-      },
       {
         "from": "node_modules/@primer/primitives/LICENSE",
         "to": "licenses/primer-primitives.txt"

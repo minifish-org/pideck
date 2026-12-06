@@ -105,13 +105,15 @@ async function verify() {
     if (process.env[name]) environment[name] = process.env[name];
   }
   const provider = await openSmokeProvider({ imagePath });
-  environment.AZURE_OPENAI_API_KEY = "pideck-smoke-key";
   environment.AZURE_OPENAI_BASE_URL = provider.endpoint;
   const args = ["--data-dir", dataDir, "--model", "azure/gpt-4.1"];
   let terminal;
   let contender;
   try {
-    await mkdir(project);
+    await Promise.all([mkdir(project), mkdir(dataDir, { mode: 0o700 })]);
+    await writeFile(join(dataDir, "provider-credentials.json"), JSON.stringify({
+      azure: { type: "api_key", key: "pideck-smoke-key" },
+    }), { mode: 0o600 });
     await writeFile(file, source);
     await writeFile(join(project, imagePath), Buffer.from(image, "base64"));
     contender = openTerminalPty([...args, "--project", project], { env: environment });
@@ -192,7 +194,7 @@ async function verify() {
     await terminal.waitFor("the cancelled send from a scrolled position", screen => screen.includes("Cancelled"));
 
     await terminal.exit(130);
-    console.log("Terminal trust prompt, Azure SSE, Durable tools, ownership, resize, images, session focus, folded logs, scrollbar drag, send autoscroll, and cancellation passed.");
+    console.log("Terminal saved credentials before and after restart, trust prompt, Azure SSE, Durable tools, ownership, resize, images, session focus, folded logs, scrollbar drag, send autoscroll, and cancellation passed.");
   } finally {
     contender?.close();
     terminal?.close();

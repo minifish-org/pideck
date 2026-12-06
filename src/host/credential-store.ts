@@ -2,7 +2,7 @@ import type { AuthOperationOptions, Credential, CredentialStore } from "@earendi
 import { AsyncLocalStorage } from "node:async_hooks";
 
 // pi-ai resolves and refreshes credentials under modify's per-provider lock.
-// Commit to the OS-encrypted vault before publishing the new value to requests.
+// Commit to disk before publishing the new value to requests.
 export class PersistentCredentials implements CredentialStore {
   private readonly values: Map<string, Credential>;
   private readonly pending = new Map<string, Promise<void>>();

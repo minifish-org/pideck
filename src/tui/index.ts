@@ -4,14 +4,11 @@ import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { matchesShortcut, runApp } from "tui";
-import type { CredentialStore } from "@earendil-works/pi-ai";
 import { Workspace } from "./TerminalWorkspaceView";
 import { createTerminalController } from "./controller";
-import { launchDesktopTerminal } from "./desktop-launch";
 import { createTerminalView } from "./renderer";
 import { createTerminalWorkspace, defaultTerminalWorkspaceDirectory } from "./workspace";
 import type { TerminalWorkspace } from "./workspace";
-export { openTerminalCredentials } from "./credentials";
 
 const help = `Usage: npm run start:tui -- [project-directory] [options]
 
@@ -20,7 +17,7 @@ const help = `Usage: npm run start:tui -- [project-directory] [options]
   --session <id>          Open a session from the selected project
   --model <provider/id>   Choose a configured model
   --data-dir <path>       Use a different local workspace directory
-  --env-only             Use environment credentials without unlocking saved connections
+  --env-only             Use environment credentials without reading the saved credentials file
   -h, --help             Show usage
 
 Tab changes focus. Use the wheel or arrow keys in the conversation to scroll.
@@ -71,11 +68,7 @@ async function chooseProject(workspace: TerminalWorkspace, input: string, trust:
   }
 }
 
-export async function runTerminal(args: string[], options: {
-  dataDir?: string;
-  appVersion?: string;
-  openCredentials?: () => Promise<CredentialStore>;
-} = {}) {
+async function runTerminal(args: string[]) {
   const { positionals, values } = parseArgs({
     args,
     allowPositionals: true,
@@ -107,9 +100,7 @@ export async function runTerminal(args: string[], options: {
   if (!process.stdin.isTTY || !process.stdout.isTTY) {
     throw new Error("Run the terminal client from an interactive terminal.");
   }
-  const dataDir = options.dataDir ?? (values["data-dir"] ? resolve(values["data-dir"]) : defaultTerminalWorkspaceDirectory());
-  const openCredentials = values["env-only"] ? undefined : options.openCredentials;
-  if (!values["env-only"] && !openCredentials && await launchDesktopTerminal(args, dataDir)) return;
+  const dataDir = values["data-dir"] ? resolve(values["data-dir"]) : defaultTerminalWorkspaceDirectory();
 
   const cancellation = new AbortController();
   let signalExit: number | undefined;
@@ -118,7 +109,7 @@ export async function runTerminal(args: string[], options: {
   process.on("SIGINT", interrupt);
   process.on("SIGTERM", terminate);
   try {
-    const host = await createTerminalWorkspace({ dataDir, appVersion: options.appVersion, openCredentials });
+    const host = await createTerminalWorkspace({ dataDir, envOnly: values["env-only"] });
     try {
       cancellation.signal.throwIfAborted();
       const project = projectPath ? await chooseProject(host, projectPath, values.trust === true, cancellation.signal) : undefined;
@@ -178,6 +169,6 @@ export async function startTerminal(args: string[]) {
   }
 }
 
-if (!process.versions.electron && process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   await startTerminal(process.argv.slice(2));
 }

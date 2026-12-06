@@ -11,6 +11,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { createModels } from "@earendil-works/pi-ai/models";
 import { fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai/providers/faux";
+import { credentialFileName, openWorkspaceCredentials } from "../src/host/credentials-file.js";
 import { Runtime } from "../src/host/runtime.js";
 import type { ChatView, HostEvent } from "../src/shared/api.js";
 import { createTerminalWorkspace } from "../src/tui/workspace.js";
@@ -101,6 +102,43 @@ test("terminal and desktop host share a single Durable owner and the same persis
   } finally {
     await Promise.all([terminal?.close(), desktop?.close()]);
     await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("terminal uses the workspace credential file by default and skips it in environment-only mode", async () => {
+  const dataDir = await mkdtemp(join(tmpdir(), "pideck-terminal-credentials-"));
+  const oldKey = process.env.DEEPSEEK_API_KEY;
+  let terminal: Awaited<ReturnType<typeof createTerminalWorkspace>> | undefined;
+  try {
+    delete process.env.DEEPSEEK_API_KEY;
+    const saved = await openWorkspaceCredentials(dataDir);
+    await saved.modify("deepseek", async () => ({ type: "api_key", key: "fixture-deepseek-key" }));
+    await saved.close();
+
+    terminal = await createTerminalWorkspace({ dataDir });
+    const passive = await terminal.invoke("model:list");
+    assert.equal(passive.savedConnectionsPending, true);
+    assert.ok(!passive.models.some(model => model.provider === "deepseek" && model.configured));
+    const active = await terminal.invoke("model:list", { useSaved: true });
+    assert.equal(active.savedConnectionsPending, false);
+    assert.ok(active.models.some(model => model.provider === "deepseek" && model.configured));
+    await terminal.close();
+
+    await writeFile(join(dataDir, credentialFileName), "not a credential record");
+    terminal = await createTerminalWorkspace({ dataDir });
+    await assert.rejects(terminal.invoke("model:list", { useSaved: true }), /credentials/i);
+    await terminal.close();
+
+    process.env.DEEPSEEK_API_KEY = "fixture-environment-key";
+    terminal = await createTerminalWorkspace({ dataDir, envOnly: true });
+    const env = await terminal.invoke("model:list", { useSaved: true });
+    assert.equal(env.savedConnectionsPending, false);
+    assert.ok(env.models.some(model => model.provider === "deepseek" && model.configured));
+  } finally {
+    if (oldKey !== undefined) process.env.DEEPSEEK_API_KEY = oldKey;
+    else delete process.env.DEEPSEEK_API_KEY;
+    await terminal?.close();
+    await rm(dataDir, { recursive: true, force: true });
   }
 });
 

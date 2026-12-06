@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
@@ -16,12 +16,14 @@ const { distributionPathIssues, auditPackageVersions, checkDistribution } = awai
 };
 
 test('distribution checks distinguish saved secrets and browser state from credential-related application code', () => {
-  const bad = ['app.asar/.env', 'automation/.env.local', 'app.asar/provider-credentials',
+  const bad = ['app.asar/.env', 'automation/.env.local', 'app.asar/provider-credentials', 'app.asar/provider-credentials.json',
+    'app.asar/provider-credentials.tmp', 'app.asar/provider-credentials.json.00000000-0000-4000-8000-000000000000.tmp',
     'app.asar/dist/workspace.sqlite-wal', 'app.asar/dist/tool-output/result.txt', 'automation/browser-data/Cookies',
     'app.asar/.ssh/id_ed25519', 'automation/user.p12'];
   for (const path of bad) assert.ok(distributionPathIssues([{ path }]).length > 0, path);
   assert.deepEqual(distributionPathIssues([
-    { path: 'app.asar/dist/main/credentials.js' }, { path: 'app.asar/dist/automation/profile.js' },
+    { path: 'app.asar/dist/main/credentials.js' }, { path: 'app.asar/dist/host/credentials-file.js' },
+    { path: 'app.asar/dist/automation/profile.js' },
     { path: 'automation/node_modules/playwright-core/browsers.json' },
     { path: 'automation/node_modules/playwright-core/lib/server/chromium', directory: true },
     { path: 'automation/node/lib/node_modules/npm/node_modules/undici/lib/web/cookies', directory: true },
@@ -29,6 +31,29 @@ test('distribution checks distinguish saved secrets and browser state from crede
   ]), []);
   assert.ok(distributionPathIssues([{ path: 'Default/Cookies' }]).some(issue => issue.reason.startsWith('Potential credential')));
   assert.ok(distributionPathIssues([{ path: 'app.asar/.env', directory: true }]).length > 0);
+});
+
+test('electron-builder excludes provider credential files placed under dist', async () => {
+  const { FileMatcher } = await import('app-builder-lib/out/fileMatcher.js');
+  const { build } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
+  const directory = await mkdtemp(join(tmpdir(), 'pideck-package-filter-'));
+  const filter = new FileMatcher(directory, join(directory, 'out'), value => value, build.files).createFilter();
+  try {
+    for (const [path, included] of [
+      ['dist/main/index.js', true],
+      ['dist/provider-credentials.json', false],
+      ['dist/local-profile/provider-credentials.json.00000000-0000-4000-8000-000000000000.tmp', false],
+      ['dist/local-profile/provider-credentials', false],
+      ['dist/local-profile/provider-keys.json', false],
+    ] as const) {
+      const file = join(directory, path);
+      await mkdir(dirname(file), { recursive: true });
+      await writeFile(file, 'fixture');
+      assert.equal(filter(file, await lstat(file)), included, path);
+    }
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
 });
 
 test('an actual ASAR license inventory contributes compiled renderer versions absent from individual package manifests', async () => {

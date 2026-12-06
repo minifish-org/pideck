@@ -1,106 +1,117 @@
 import assert from "node:assert/strict";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { execFileSync } from "node:child_process";
+import { chmod, mkdir, mkdtemp, readFile, readdir, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { PersistentCredentials } from "../src/host/credential-store";
+import { credentialFileName, CredentialWorktreeError, openWorkspaceCredentials } from "../src/host/credentials-file";
 import { Runtime } from "../src/host/runtime";
-import { CredentialVault } from "../src/main/credentials";
-import { openTerminalCredentials } from "../src/tui/credentials";
+import { shellEnvironment } from "../src/host/shell-env";
 
-test("credential migration and concurrent OAuth writes retain encrypted data across reopen", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "pideck-vault-"));
-  // Reversible test encoding at the OS encryption boundary. Electron supplies
-  // actual safeStorage in the app; the fixture checks migration and publication.
-  const encode = (bytes: Buffer) => Buffer.from(bytes.map(byte => byte ^ 0xa5));
-  let failWrites = true;
-  const encryption = {
-    async isAsyncEncryptionAvailable() { return true; },
-    getSelectedStorageBackend() { return "gnome_libsecret" as const; },
-    async encryptStringAsync(text: string) {
-      if (failWrites) throw new Error("Fixture is locked");
-      return encode(Buffer.from(text, "utf8"));
-    },
-    async decryptStringAsync(buffer: Buffer) {
-      return { result: encode(buffer).toString("utf8"), shouldReEncrypt: false };
-    },
-  };
+const apiKey = { type: "api_key", key: "saved-fixture-key" } as const;
+const oauth = {
+  type: "oauth", access: "fixture-access", refresh: "fixture-refresh",
+  expires: 1234, enterpriseUrl: "https://example.invalid",
+} as const;
+
+test("local credentials serialize concurrent changes and preserve legacy files across reopen", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "pideck-credentials-"));
   try {
-    const legacy = join(directory, "provider-keys.json");
-    const legacyContents = JSON.stringify({ openai: encode(Buffer.from("legacy-test-key")).toString("base64") });
-    await writeFile(legacy, legacyContents);
-    const vault = new CredentialVault(directory, encryption);
-    await assert.rejects(vault.snapshot(), /credential store/);
-    assert.equal(await readFile(legacy, "utf8"), legacyContents);
-    failWrites = false;
-    assert.deepEqual((await vault.snapshot()).openai, { type: "api_key", key: "legacy-test-key" });
-    await assert.rejects(readFile(legacy), { code: "ENOENT" });
+    const legacy = ["provider-credentials", "provider-keys.json"].map(file => join(directory, file));
+    await Promise.all(legacy.map(path => writeFile(path, "sealed fixture")));
+    const first = await openWorkspaceCredentials(directory);
+    assert.equal(first.savedConnectionsPending, false);
+    assert.deepEqual(await first.list(), []);
+
+    const env = { type: "api_key", env: { CLOUDFLARE_ACCOUNT_ID: "fixture-account" } } as const;
     await Promise.all([
-      vault.write("anthropic", { type: "api_key", key: "second-test-key" }),
-      vault.write("github-copilot", { type: "oauth", access: "access-test-token", refresh: "refresh-test-token",
-        expires: 1234, enterpriseUrl: "https://example.invalid" }),
+      first.modify("deepseek", async () => apiKey),
+      first.modify("github-copilot", async () => oauth),
+      first.modify("cloudflare-ai-gateway", async () => env),
     ]);
-    const disk = await readFile(join(directory, "provider-credentials"), "utf8");
-    assert.ok(!disk.includes("test-token") && !disk.includes("test-key"));
-    const reopened = new CredentialVault(directory, encryption);
-    assert.deepEqual(await reopened.snapshot(), Object.assign(Object.create(null), await vault.snapshot()));
-    await reopened.write("github-copilot", null);
-    assert.equal((await new CredentialVault(directory, encryption).snapshot())["github-copilot"], undefined);
-    await reopened.write("anthropic", null);
-    await writeFile(legacy, legacyContents); // A stale pre-migration file must not resurrect a disconnected key.
-    await reopened.write("openai", null);
-    assert.equal(await new CredentialVault(directory, encryption).hasSavedCredentials(), false);
+    const file = join(directory, credentialFileName);
+    if (process.geteuid) assert.equal((await stat(file)).mode & 0o777, 0o600);
+    await first.close();
+
+    const reopened = await openWorkspaceCredentials(directory);
+    assert.equal(reopened.savedConnectionsPending, true);
+    assert.deepEqual(await reopened.passive(() => reopened.list()), []);
+    assert.deepEqual(await reopened.read("deepseek"), apiKey);
+    assert.deepEqual(await reopened.read("github-copilot"), oauth);
+    assert.deepEqual(await reopened.read("cloudflare-ai-gateway"), env);
+    assert.ok(!JSON.stringify(await reopened.list()).includes(apiKey.key));
+    await Promise.all([
+      reopened.delete("deepseek"),
+      reopened.delete("github-copilot"),
+      reopened.delete("cloudflare-ai-gateway"),
+    ]);
+    await reopened.close();
+    await assert.rejects(readFile(file), { code: "ENOENT" });
+    assert.deepEqual(await Promise.all(legacy.map(path => readFile(path, "utf8"))), ["sealed fixture", "sealed fixture"]);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }
 });
 
-test("opening a saved profile and reading its model catalog never access the OS credential store", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "pideck-lazy-vault-"));
+test("a Git worktree must ignore both credential paths and leave them untracked", async t => {
+  const root = await mkdtemp(join(tmpdir(), "pideck-git-credentials-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const profile = join(root, "profile data");
+  const file = join(profile, credentialFileName);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: root, env: shellEnvironment(), stdio: "ignore" });
+  git("init", "-q");
+  const excludes = join(root, ".git", "empty-excludes");
+  await writeFile(excludes, "");
+  git("config", "core.excludesfile", excludes);
+  await mkdir(profile);
+  const store = await openWorkspaceCredentials(profile);
+  const save = () => store.modify("deepseek", async () => apiKey);
+
+  await assert.rejects(save(), CredentialWorktreeError);
+  assert.deepEqual(await readdir(profile), []);
+
+  const ignore = join(root, ".gitignore");
+  await writeFile(ignore, `${credentialFileName}\n`);
+  await assert.rejects(save(), CredentialWorktreeError);
+  assert.deepEqual(await readdir(profile), []);
+
+  await writeFile(ignore, `${credentialFileName}*\n`);
+  await save();
+  assert.deepEqual(await readdir(profile), [credentialFileName]);
+
+  git("add", "-f", join("profile data", credentialFileName));
+  await assert.rejects(store.modify("deepseek", async () => ({ ...apiKey, key: "replacement-fixture-key" })),
+    CredentialWorktreeError);
+  assert.deepEqual(JSON.parse(await readFile(file, "utf8")), { deepseek: apiKey });
+  await store.close();
+});
+
+test("a passive model catalog stays usable until the local credential file is requested", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "pideck-lazy-credentials-"));
   const originalOpenAI = process.env.OPENAI_API_KEY;
   const originalAzure = process.env.AZURE_OPENAI_API_KEY;
   delete process.env.OPENAI_API_KEY;
   process.env.AZURE_OPENAI_API_KEY = "ambient-fixture-key";
-  let allowed = false;
-  let probes = 0;
-  let decrypts = 0;
-  const vault = new CredentialVault(directory, {
-    async isAsyncEncryptionAvailable() { probes++; return allowed; },
-    getSelectedStorageBackend() { return "gnome_libsecret"; },
-    async encryptStringAsync() { assert.fail("Reading credentials must not write to the OS store."); },
-    async decryptStringAsync(buffer) {
-      decrypts++;
-      assert.equal(buffer.toString(), "sealed-fixture");
-      return { result: '{"openai":{"type":"api_key","key":"saved-fixture-key"}}', shouldReEncrypt: false };
-    },
-  });
   let runtime: Runtime | undefined;
   try {
-    assert.equal(await vault.hasSavedCredentials(), false);
-    await writeFile(join(directory, "provider-credentials"), "sealed-fixture");
-    assert.equal(await vault.hasSavedCredentials(), true);
-    const credentials = new PersistentCredentials({}, (provider, value) => vault.write(provider, value),
-      () => vault.snapshot());
+    const file = join(directory, credentialFileName);
+    await writeFile(file, "sensitive-fixture-invalid-json", { mode: 0o600 });
+    const credentials = await openWorkspaceCredentials(directory);
     runtime = await Runtime.open(directory, {}, undefined, credentials);
     const passive = await runtime.modelCatalog();
     assert.equal(passive.savedConnectionsPending, true);
     assert.ok(passive.models.some(model => model.provider === "azure" && model.configured));
     assert.ok(!passive.models.some(model => model.provider === "openai" && model.configured));
-    assert.deepEqual([probes, decrypts], [0, 0]);
 
-    const unlock = () => runtime!.modelCatalog(true);
-    await Promise.all([assert.rejects(unlock(), /credential store/), assert.rejects(unlock(), /credential store/)]);
-    assert.deepEqual([probes, decrypts], [1, 0]);
+    await assert.rejects(runtime.modelCatalog(true), (error: Error) =>
+      error.message.includes("invalid credentials") && !error.message.includes("sensitive-fixture"));
     assert.equal((await runtime.modelCatalog()).savedConnectionsPending, true);
-    assert.deepEqual([probes, decrypts], [1, 0]);
 
-    allowed = true;
-    const catalog = await unlock();
+    await writeFile(file, JSON.stringify({ openai: apiKey }));
+    const catalog = await runtime.modelCatalog(true);
     assert.equal(catalog.savedConnectionsPending, false);
     assert.ok(catalog.models.some(model => model.provider === "openai" && model.configured));
-    assert.ok(!JSON.stringify(catalog).includes("fixture-key"));
-    assert.equal((await runtime.modelCatalog()).savedConnectionsPending, false);
-    assert.deepEqual([probes, decrypts], [2, 1]);
+    assert.ok(!JSON.stringify(catalog).includes(apiKey.key));
   } finally {
     if (originalOpenAI === undefined) delete process.env.OPENAI_API_KEY;
     else process.env.OPENAI_API_KEY = originalOpenAI;
@@ -111,53 +122,61 @@ test("opening a saved profile and reading its model catalog never access the OS 
   }
 });
 
-test("terminal vault reuse writes refreshed OAuth credentials back without saving plaintext", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "pideck terminal vault "));
-  const encode = (bytes: Buffer) => Buffer.from(bytes.map(byte => byte ^ 0xa5));
-  const encryption = {
-    async isAsyncEncryptionAvailable() { return true; },
-    getSelectedStorageBackend() { return "gnome_libsecret" as const; },
-    async encryptStringAsync(text: string) { return encode(Buffer.from(text)); },
-    async decryptStringAsync(buffer: Buffer) {
-      return { result: encode(buffer).toString("utf8"), shouldReEncrypt: false };
-    },
-  };
-  const old = {
-    type: "oauth", access: "old-fixture-access", refresh: "old-fixture-refresh", expires: 10,
-  } as const;
-  const refreshed = {
-    type: "oauth", access: "new-fixture-access", refresh: "new-fixture-refresh", expires: 20,
-  } as const;
-  const apiKey = { type: "api_key", key: "saved-fixture-key" } as const;
+test("credential storage rejects unsafe paths and permissions without modifying the target", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "pideck-credential-permissions-"));
+  const file = join(directory, credentialFileName);
   try {
-    const vault = new CredentialVault(directory, encryption);
-    await vault.write("deepseek", apiKey);
-    await vault.write("openai-codex", old);
-    const terminal = await openTerminalCredentials(new CredentialVault(directory, encryption));
-    assert.ok(terminal instanceof PersistentCredentials);
-    assert.equal(terminal.savedConnectionsPending, true);
-    assert.equal(await terminal.passive(() => terminal.read("deepseek")), undefined);
-    assert.deepEqual(await terminal.read("deepseek"), apiKey);
-    assert.deepEqual(await terminal.read("openai-codex"), old);
-    await assert.rejects(terminal.modify("deepseek", async () => ({ type: "api_key", key: "different-key" })), /desktop app/);
+    await mkdir(file);
+    const unavailable = await openWorkspaceCredentials(directory);
+    await assert.rejects(unavailable.read("deepseek"), /regular.*0600/);
+    await rm(file, { recursive: true });
+
+    if (!process.geteuid) return;
+    const contents = JSON.stringify({ deepseek: apiKey });
+    const target = join(directory, "private-fixture");
+    await writeFile(target, contents, { mode: 0o600 });
+    await symlink(target, file);
+    const linked = await openWorkspaceCredentials(directory);
+    await assert.rejects(linked.read("deepseek"), /regular.*0600/);
+    await assert.rejects(linked.delete("deepseek"), /regular.*0600/);
+    assert.equal(await readFile(target, "utf8"), contents);
+    await rm(file);
+
+    await writeFile(file, contents, { mode: 0o600 });
+    await chmod(file, 0o644);
+    const tooBroad = await openWorkspaceCredentials(directory);
+    await assert.rejects(tooBroad.modify("deepseek", async () => undefined), /regular.*0600/);
+    assert.equal(await readFile(file, "utf8"), contents);
+  } finally {
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("credential refresh completes before close and is available to the next host", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "pideck-credential-refresh-"));
+  try {
+    const first = await openWorkspaceCredentials(directory);
+    await first.modify("deepseek", async () => apiKey);
+    await first.modify("github-copilot", async () => oauth);
     const refreshing = Promise.withResolvers<void>();
     const finishRefresh = Promise.withResolvers<void>();
-    const request = terminal.modify("openai-codex", async () => {
+    const refreshed = { ...oauth, refresh: "next-fixture-refresh", expires: 12345 };
+    const request = first.modify("github-copilot", async current => {
+      assert.deepEqual(current, oauth);
       refreshing.resolve();
       await finishRefresh.promise;
       return refreshed;
     });
     await refreshing.promise;
-    const closing = terminal.close();
-    await assert.rejects(terminal.modify("openai-codex", async () => old), /closed/);
+    const closing = first.close();
+    await assert.rejects(first.modify("github-copilot", async () => oauth), /closed/);
     finishRefresh.resolve();
     await closing;
     assert.deepEqual(await request, refreshed);
-    const reopened = new CredentialVault(directory, encryption);
-    assert.deepEqual((await reopened.snapshot())["openai-codex"], refreshed);
-    assert.deepEqual((await reopened.snapshot()).deepseek, apiKey);
-    const contents = await readFile(join(directory, "provider-credentials"), "utf8");
-    assert.ok(!contents.includes("fixture-refresh") && !contents.includes("fixture-key"));
+
+    const reopened = await openWorkspaceCredentials(directory);
+    assert.deepEqual(await reopened.read("deepseek"), apiKey);
+    assert.deepEqual(await reopened.read("github-copilot"), refreshed);
   } finally {
     await rm(directory, { recursive: true, force: true });
   }

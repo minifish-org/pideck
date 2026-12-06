@@ -1,16 +1,17 @@
 import { homedir } from "node:os";
 import { isAbsolute, join } from "node:path";
-import { InMemoryCredentialStore, type CredentialStore } from "@earendil-works/pi-ai";
+import { InMemoryCredentialStore } from "@earendil-works/pi-ai";
 import type { Models } from "@earendil-works/pi-ai/models";
 import { AuthFlows } from "../host/auth-flows.js";
 import type { ChatWatch } from "../host/chat-watch.js";
+import { openWorkspaceCredentials } from "../host/credentials-file.js";
 import { Runtime } from "../host/runtime.js";
 import { listChanges, readPatch, watchChanges } from "../host/review.js";
 import { readMessageFile, resolveMessageFile } from "../host/message-links.js";
 import type { Command, Commands, HostEvent, Pideck, Project, RemovalResult, Selection } from "../shared/api.js";
 import type { RemovalPreview } from "../shared/transport.js";
 
-type Options = { dataDir?: string; appVersion?: string; models?: Models; openCredentials?: () => Promise<CredentialStore> };
+type Options = { dataDir?: string; models?: Models; envOnly?: boolean };
 type Request = { [C in Command]: { command: C; payload: Commands[C][0] } }[Command];
 export type TerminalWorkspace = Pideck & {
   addProject(directory: string): Promise<Project>;
@@ -32,7 +33,7 @@ export function defaultTerminalWorkspaceDirectory(): string {
 const owner = 1;
 
 export async function createTerminalWorkspace({
-  dataDir = defaultTerminalWorkspaceDirectory(), appVersion, models, openCredentials,
+  dataDir = defaultTerminalWorkspaceDirectory(), models, envOnly,
 }: Options = {}): Promise<TerminalWorkspace> {
   const listeners = new Set<(event: HostEvent) => void>();
   const watches = new Map<string, Selection & { watch?: ChatWatch }>();
@@ -48,12 +49,12 @@ export async function createTerminalWorkspace({
   }
 
   async function open() {
-    const credentials = await openCredentials?.() ?? new InMemoryCredentialStore();
+    const credentials = envOnly ? new InMemoryCredentialStore() : () => openWorkspaceCredentials(dataDir);
     const runtime = await Runtime.open(dataDir, {}, models, credentials, () => {
       disconnected = new Error("The workspace storage disconnected. Reconnect to reopen it.");
       emit({ type: "host:disconnected", message: disconnected.message });
-    }, undefined, [], undefined, appVersion, { terminal: true });
-    return { runtime, auth: new AuthFlows(runtime.models, credentials, (_owner, event) => emit(event)) };
+    }, undefined, [], undefined, undefined, { terminal: true });
+    return { runtime, auth: new AuthFlows(runtime.models, runtime.credentials, (_owner, event) => emit(event)) };
   }
 
   let { runtime, auth } = await open();

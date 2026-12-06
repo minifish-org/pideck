@@ -4,7 +4,6 @@ import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { build } from 'esbuild';
-import type { CredentialVault } from '../src/main/credentials';
 import type { HostClient as Client } from '../src/main/host-client';
 import type { ToHost } from '../src/shared/transport';
 import { validPayload } from '../src/main/validation';
@@ -41,8 +40,7 @@ async function fixture() {
   new Function('require', 'module', 'exports', code)(
     (name: string) => name === 'electron' ? electron : nativeRequire(name), module, module.exports);
   let restarts = 0;
-  const vault = { hasSavedCredentials: async () => false } as CredentialVault;
-  const client = new module.exports.HostClient('/unused-profile', appVersion, vault, () => {}, () => { restarts++; }, () => {});
+  const client = new module.exports.HostClient('/unused-profile', appVersion, () => {}, () => { restarts++; }, () => {});
   return { client, processes, restarts: () => restarts };
 }
 

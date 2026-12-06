@@ -1,12 +1,10 @@
-import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, net, powerMonitor, protocol, safeStorage, session, shell } from "electron";
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, nativeTheme, net, powerMonitor, protocol, session, shell } from "electron";
 import type { IpcMainInvokeEvent, MessageBoxOptions } from "electron";
 import { mkdir, stat } from "node:fs/promises";
-import { isAbsolute, join, resolve, sep } from "node:path";
+import { join, resolve, sep } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { eventChannel, invokeChannel, menuStateChannel, type RemovalTarget } from "../shared/transport";
 import { safeAuthUrl } from "../host/auth-flows";
-import { CredentialVault } from "./credentials";
-import { terminalAppFlag, terminalAppProfile } from "../shared/terminal-launch";
 import { HostClient } from "./host-client";
 import { installDesktopMenu, isMenuState } from "./menu";
 import { checkForUpdate, releasesPage } from "./update-check";
@@ -40,15 +38,9 @@ const csp = [
 ].join("; ");
 
 app.enableSandbox();
-const args = process.argv.slice(app.isPackaged ? 1 : 2);
-const terminalMode = args[0] === terminalAppFlag;
-if (terminalMode) {
-  if (process.platform === "darwin") app.setActivationPolicy("prohibited");
-} else {
-  protocol.registerSchemesAsPrivileged([
-    { scheme: "pideck", privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } },
-  ]);
-}
+protocol.registerSchemesAsPrivileged([
+  { scheme: "pideck", privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true } },
+]);
 
 let mainWindow: BrowserWindow | undefined;
 let desktopMenu: ReturnType<typeof installDesktopMenu> | undefined;
@@ -416,11 +408,10 @@ async function initialize() {
   });
   if (notificationLaunch) reminders.activate(notificationLaunch);
   await reminders.ready;
-  const vault = new CredentialVault(dataDir, safeStorage);
   const targetOS = process.platform === "darwin" ? "mac" : process.platform === "win32" ? "win" : process.platform;
   const automationDirectory = app.isPackaged ? join(process.resourcesPath, "automation")
     : fileURLToPath(new URL(`../../release/automation-assets/${targetOS}-${process.arch}/`, import.meta.url));
-  const client = new HostClient(dataDir, app.getVersion(), vault, (target, event) => {
+  const client = new HostClient(dataDir, app.getVersion(), (target, event) => {
     if (target === owner && mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(eventChannel, event);
   }, () => {
     if (mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send(eventChannel, { type: "host:restart" });
@@ -653,23 +644,7 @@ async function initialize() {
   void drainFolders();
 }
 
-if (terminalMode) {
-  const profile = args[1]?.startsWith(terminalAppProfile) ? args[1].slice(terminalAppProfile.length) : "";
-  if (!isAbsolute(profile) || args[2] !== "--") app.exit(1);
-  else {
-    const entry = new URL("../tui/index.js", import.meta.url);
-    void app.whenReady().then(() => import(entry.href)).then(({ openTerminalCredentials, runTerminal }) =>
-      runTerminal(args.slice(3), {
-        dataDir: profile,
-        appVersion: app.getVersion(),
-        openCredentials: () => openTerminalCredentials(new CredentialVault(profile, safeStorage)),
-      })
-    ).then(() => app.exit(Number(process.exitCode) || 0), error => {
-      process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`);
-      app.exit(1);
-    });
-  }
-} else if (!app.requestSingleInstanceLock()) app.quit();
+if (!app.requestSingleInstanceLock()) app.quit();
 else {
   app.once("ready", (_event, launchInfo) => { notificationLaunch = activityNotificationLaunchId(launchInfo); });
   app.on("open-file", (event, path) => { event.preventDefault(); queueFolders([path]); });

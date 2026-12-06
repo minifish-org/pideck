@@ -176,20 +176,20 @@ export class Runtime {
     private readonly workspaceLease: DatabaseSync,
     private readonly harness: Harness,
     readonly models: Models,
+    readonly credentials: CredentialStore,
     private readonly outputRoot: string,
     private readonly imageProcessor: ImageProcessor,
     private readonly savedCredentials?: PersistentCredentials,
     private readonly onStorageFailure?: () => void,
     private readonly lifetimeId: string = processLifetime,
     private readonly automation?: Automation,
-    private readonly terminal = false,
   ) {}
 
   static async open(
     dataDir: string,
     keys: Record<string, string> = {},
     suppliedModels?: Models,
-    credentials: CredentialStore = new InMemoryCredentialStore(),
+    credentialSource: CredentialStore | (() => Promise<CredentialStore>) = new InMemoryCredentialStore(),
     onStorageFailure?: () => void,
     lifetimeId: string = processLifetime,
     closedWindows: readonly number[] = [],
@@ -200,7 +200,10 @@ export class Runtime {
     await mkdir(dataDir, { recursive: true, mode: 0o700 });
     const workspaceLease = claimWorkspace(dataDir);
     let openedMetadata: Metadata | undefined;
+    let savedCredentials: PersistentCredentials | undefined;
     try {
+      const credentials = typeof credentialSource === "function" ? await credentialSource() : credentialSource;
+      savedCredentials = credentials instanceof PersistentCredentials ? credentials : undefined;
       const metadata = openedMetadata = new Metadata(join(dataDir, "workspace.sqlite"), options.terminal);
       const durablePath = join(dataDir, "conversations.sqlite");
       const outputRoot = join(dataDir, "tool-output");
@@ -209,7 +212,6 @@ export class Runtime {
         modelsStore: metadata.modelsStore,
         identity: { userAgent: { custom: appVersion ? `Pideck/${appVersion}` : "Pideck" } },
       });
-      const savedCredentials = credentials instanceof PersistentCredentials ? credentials : undefined;
       const restoreCatalogs = () => models.refresh({ allowNetwork: false });
       if (!suppliedModels) savedCredentials?.onUnlock(restoreCatalogs);
       for (const [provider, key] of Object.entries(keys)) {
@@ -242,7 +244,7 @@ export class Runtime {
         // cannot resume them, leave their durable task records for Electron.
         const { harness: viewer } = await openHarness(durablePath, { models, registry, readOnly: true });
         try {
-          await requireRecoveryCredentials(viewer, models, savedCredentials ? () => savedCredentials.unlock() : undefined);
+          await requireRecoveryCredentials(viewer, models, () => savedCredentials?.unlock());
         }
         finally { await viewer.close(context); }
       }
@@ -259,8 +261,8 @@ export class Runtime {
             ? { runtime: automation, projectId: project.id, conversationId: String(conversationId) } : undefined);
         },
       });
-      const runtime = new Runtime(metadata, workspaceLease, harness, models, outputRoot, imageProcessor,
-        savedCredentials, onStorageFailure, lifetimeId, automation, options.terminal);
+      const runtime = new Runtime(metadata, workspaceLease, harness, models, credentials, outputRoot, imageProcessor,
+        savedCredentials, onStorageFailure, lifetimeId, automation);
       for (const windowId of closedWindows) runtime.closedEditOwners.add(windowId);
       try {
         await runtime.recoverSessionStarts();
@@ -282,7 +284,7 @@ export class Runtime {
       return runtime;
     } catch (error) {
       try {
-        if (options.terminal && credentials instanceof PersistentCredentials) await credentials.close();
+        await savedCredentials?.close();
         openedMetadata?.close();
       }
       finally { workspaceLease.close(); }
@@ -992,7 +994,7 @@ export class Runtime {
       }
     }).finally(async () => {
       try {
-        if (this.terminal) await this.savedCredentials?.close();
+        await this.savedCredentials?.close();
         this.metadata.close();
       }
       finally { this.workspaceLease.close(); }
