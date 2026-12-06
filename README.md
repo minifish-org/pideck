@@ -18,16 +18,16 @@ These are packaging targets, not a claim that every operating-system release or 
 
 ## Run locally
 
-Use Node.js 22.23.5 for the build, matching CI and the bundled runtime, and the Git/Bash requirements above. Native dependencies may require your platform's C/C++ build tools if a matching prebuilt binary is unavailable.
+Use Node.js 24.22.3 for Electron and TUI development, matching `.nvmrc` and CI. Follow the Git/Bash requirements above. Native dependencies may require your platform's C/C++ build tools if a matching prebuilt binary is unavailable.
 
 ```sh
-npm ci
+npm ci --engine-strict
 npm run dev
 ```
 
 Installation runs Electron Builder's native dependency preparation against the pinned Electron version, including node-pty's executable spawn helper. Do not skip the root install script for a working development terminal. Chord's optional React peer is narrowly overridden to retain the renderer's patched React version rather than downgrade it to the peer's exact patch.
 
-The first development launch prepares the bundled Node.js and Playwright CLI before building the app. This downloads fixed upstream versions into `release/automation-downloads/`; later preparations reuse the verified download cache. `npm run build` only compiles the app and does not download browser executables. To prepare the tools separately, run `npm run prepare:automation`. Browser executables are prepared by the pinned upstream installer when first needed, under application data.
+The first development launch prepares the desktop package’s tool environment with Node.js 22.23.5, npm, and Playwright CLI. Preparation downloads pinned artifacts into `release/automation-downloads/`. Later launches reuse the verified download cache. `npm run build` only compiles the app and does not download browser executables. To prepare the tools separately, run `npm run prepare:automation`. Browser executables are prepared by the pinned upstream installer when first needed, under application data.
 
 Choose a project folder to begin. Opening it allows Pideck to read, edit, and run commands with your user account’s permissions, including outside that folder. Pideck creates the session when you send your first message and keeps unsent text, attached images, model and thinking choices as a draft. Expand a project in the sidebar to browse its sessions. Each project's plus button stays visible and starts a session there. The search button beside **Projects** searches session titles and project names across all projects, including collapsed projects; use ↑/↓ and Enter to open a result. The plus button beside it opens another folder. **Model providers** offers each provider’s available connection methods. These may include an API key, browser sign-in, a device code, or a provider-specific configuration prompt. Choose a model and, when supported, its thinking level in the same composer menu. New sessions default to Medium when the model supports it. Manually changing the thinking level saves a preference for that project; later new sessions inherit it, while existing sessions and their draft choices keep their own settings. Unsupported levels fall back to Medium or another level the selected model supports. Connected providers with dynamic catalogs can refresh their model list. Pasted images appear as thumbnails, and images in the composer or conversation open a full preview when clicked.
 
@@ -67,15 +67,12 @@ Provider credentials are encrypted through the operating system’s credential s
 
 ## Run in a terminal
 
-Build from the same checkout and launch the terminal client with Node.js 24.15 or later in the Node 24 series.
+Use the same Node.js 24.22.3 setup as Electron. After installing the dependencies, build and launch the terminal client.
 
 ```sh
-npm ci --engine-strict
 npm run build
 npm run start:tui -- /path/to/project
 ```
-
-Reinstall with Node.js 24 after switching from a Node.js 22 desktop setup to install the optional terminal dependency.
 
 The first launch prompts before adding a folder that the agent can execute commands in. Pass `--trust` to grant that permission explicitly. With no folder argument, the terminal opens a saved project. Use `--session <id>` or `--model <provider/id>` to start at a specific conversation or model. Supply a provider API key through its Pi AI environment variable, such as `DEEPSEEK_API_KEY`. Desktop sign-in and its encrypted credential vault are available in Electron.
 
@@ -131,13 +128,13 @@ Pull requests run the Electron frontend workflow through Durable and Playwright 
 
 ```sh
 npm run typecheck
+npm run typecheck:tui
 npm test
 npm audit --audit-level=moderate
 npm audit --prefix resources/npm-runtime --omit=dev --audit-level=moderate
 npm run check:licenses
 npm run verify:frontend
-# With Node.js 24 and tmux, after npm run build
-npm run typecheck:tui
+# The terminal check needs tmux and a preceding npm run build
 npm run verify:terminal
 npm run package
 npm run check:distribution -- --report output/playwright/distribution.json
