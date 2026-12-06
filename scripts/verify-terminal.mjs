@@ -83,7 +83,8 @@ async function verify() {
   }
   const directory = await mkdtemp(join(tmpdir(), "pideck-tui-smoke-"));
   const dataDir = join(directory, "data");
-  const project = join(directory, "terminal-smoke-project");
+  const projectName = "terminal smoke project";
+  const project = join(directory, projectName);
   const file = join(project, "example.ts");
   const imagePath = "preview.png";
   const image = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
@@ -100,6 +101,11 @@ async function verify() {
   const placeholder = "Message Pideck";
   const partial = "Package stream";
   const reply = "Package stream verified with the real coding tools.";
+  const showSidebar = "[ Show sidebar ]";
+  const hideSidebar = "[ Hide sidebar ]";
+  const searchSessions = "[ Search sessions ]";
+  const addProject = "[ Add project ]";
+  const changes = "[ Changes ]";
   const environment = { COLORTERM: "truecolor" };
   for (const name of ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR"]) {
     if (process.env[name]) environment[name] = process.env[name];
@@ -116,17 +122,36 @@ async function verify() {
     }), { mode: 0o600 });
     await writeFile(file, source);
     await writeFile(join(project, imagePath), Buffer.from(image, "base64"));
-    contender = openTerminalPty([...args, "--project", project], { env: environment });
-    await contender.waitFor("an explicit project trust prompt", screen => screen.includes("allow the agent to run commands there? [y/N]"));
-    contender.key("n");
-    contender.key("Enter");
-    await contender.waitFor("declining the project", screen => screen.includes(`${exitMarker}0`));
+    const git = (...args) => execFileSync("git", ["-c", `core.hooksPath=${join(directory, "no-hooks")}`, ...args],
+      { cwd: project, stdio: "ignore" });
+    git("init", "--quiet");
+    git("add", "--", "example.ts", imagePath);
+    git("-c", "user.email=test@example.invalid", "-c", "user.name=Pideck Smoke", "-c", "commit.gpgsign=false",
+      "commit", "--quiet", "-m", "Fixture");
+    contender = openTerminalPty([...args, project], { env: environment });
+    await contender.waitFor("an unsaved directory to require Add project", screen =>
+      screen.includes("Add project") && screen.includes(`${exitMarker}1`));
     contender.close();
     contender = undefined;
 
-    terminal = openTerminalPty([...args, "--trust", "--project", project], { env: environment });
-    await terminal.waitFor("the workspace and composer", screen =>
-      screen.includes("terminal-smoke-project") && screen.includes(placeholder));
+    terminal = openTerminalPty(args, { env: environment });
+    await terminal.waitFor("the workspace without a project", screen =>
+      screen.includes("[ Add project ]") && !screen.includes(projectName) && !screen.includes(placeholder));
+    terminal.click("[ Add project ]");
+    await terminal.waitFor("the project directory form", screen => screen.includes("Project directory"));
+    terminal.paste(file);
+    terminal.key("Enter");
+    await terminal.waitFor("a directory error in the open form", screen =>
+      screen.includes("The project directory is unavailable.") && screen.includes("Open project"));
+    terminal.key("Escape");
+    await terminal.waitFor("closing the invalid project form", screen =>
+      screen.includes("[ Add project ]") && !screen.includes("Open project") && !screen.includes(placeholder));
+    terminal.click("[ Add project ]");
+    await terminal.waitFor("the fresh project directory form", screen => screen.includes("Project directory"));
+    terminal.paste(project);
+    terminal.key("Enter");
+    await terminal.waitFor("the project added in TUI and its composer", screen =>
+      screen.includes(projectName) && screen.includes(placeholder) && screen.includes("What would you like to work on?"));
 
     contender = openTerminalPty(args, { env: environment });
     await contender.waitFor("the other owner to be rejected", screen => screen.includes("workspace is already open"));
@@ -142,6 +167,107 @@ async function verify() {
     assert.equal(await readFile(file, "utf8"), source.replace("'before'", "'after'"));
     assert.ok(provider.requests.some(request => request.input.some(item =>
       item.type === "function_call_output" && String(item.output).includes("export const result = 'after'"))));
+
+    const hasTitlebar = (screen, sidebar) => {
+      const titlebar = screen.split("\n").slice(0, 5).join("\n");
+      return titlebar.includes(sidebar) && titlebar.includes("Edit example") && titlebar.includes(changes);
+    };
+    async function verifyComposerFocus(from) {
+      terminal.paste("§");
+      await terminal.waitFor(`focus returning to the composer from ${from}`, screen => screen.includes("§"));
+      terminal.key("BSpace");
+      await terminal.waitFor("the cleared composer after checking focus", screen =>
+        screen.includes(placeholder) && !screen.includes("§"));
+    }
+
+    terminal.resize(150, 36);
+    await terminal.waitFor("the wide titlebar with a docked sidebar", screen =>
+      hasTitlebar(screen, hideSidebar) && screen.includes(searchSessions) && screen.includes(reply));
+    terminal.click(hideSidebar);
+    await terminal.waitFor("the wide titlebar with its sidebar collapsed", screen =>
+      hasTitlebar(screen, showSidebar) && !screen.includes(searchSessions) && screen.includes(reply));
+
+    terminal.click("[ Model ]");
+    await terminal.waitFor("the model dialog over the composer", screen =>
+      screen.includes("Choose a model") && screen.includes("Search models or providers") && screen.includes(placeholder));
+    terminal.paste("unmatched-model-check");
+    await terminal.waitFor("the model dialog receiving keyboard input", screen =>
+      screen.includes("unmatched-model-check") && screen.includes("No models match your search."));
+    terminal.key("Escape");
+    await terminal.waitFor("the model dialog dismissed", screen => !screen.includes("Choose a model") && screen.includes(reply));
+    await verifyComposerFocus("the model dialog");
+
+    terminal.click(showSidebar);
+    await terminal.waitFor("the wide sidebar reopened", screen =>
+      hasTitlebar(screen, hideSidebar) && screen.includes(searchSessions) && screen.includes(addProject));
+    terminal.click(searchSessions);
+    await terminal.waitFor("the session search dialog over the composer", screen =>
+      screen.includes("Search by session or project") && screen.includes(placeholder));
+    terminal.paste("unmatched-session-check");
+    await terminal.waitFor("the session search dialog receiving keyboard input", screen =>
+      screen.includes("unmatched-session-check") && screen.includes("No matching sessions."));
+    terminal.key("Escape");
+    await terminal.waitFor("the session search dialog dismissed", screen =>
+      !screen.includes("No matching sessions.") && screen.includes(reply));
+    await verifyComposerFocus("session search");
+
+    terminal.click(addProject);
+    await terminal.waitFor("the Add project dialog over the composer", screen =>
+      screen.includes("Project directory") && screen.includes("Open project") && screen.includes(placeholder));
+    terminal.key("Escape");
+    await terminal.waitFor("the Add project dialog dismissed", screen => !screen.includes("Project directory") && screen.includes(reply));
+    await verifyComposerFocus("Add project");
+
+    terminal.resize(72, 36);
+    await terminal.waitFor("the compact titlebar with its drawer closed", screen =>
+      hasTitlebar(screen, showSidebar) && !screen.includes(searchSessions) && screen.includes(placeholder));
+    terminal.click(showSidebar);
+    await terminal.waitFor("the compact sidebar opened as a drawer", screen =>
+      hasTitlebar(screen, hideSidebar) && screen.includes(searchSessions) && screen.includes(addProject));
+    terminal.key("Escape");
+    await terminal.waitFor("the compact drawer dismissed", screen =>
+      hasTitlebar(screen, showSidebar) && !screen.includes(searchSessions) && screen.includes(placeholder));
+    terminal.key("Enter");
+    await terminal.waitFor("Escape returned focus to the sidebar toggle", screen =>
+      hasTitlebar(screen, hideSidebar) && screen.includes(searchSessions));
+    terminal.click("▸ Edit example");
+    await terminal.waitFor("the compact drawer dismissed when selecting a session", screen =>
+      hasTitlebar(screen, showSidebar) && !screen.includes(searchSessions) && screen.includes(placeholder));
+    await verifyComposerFocus("selecting a session in the compact sidebar");
+
+    terminal.resize(44, 26);
+    await terminal.waitFor("a readable titlebar and composer in a very narrow terminal", screen =>
+      screen.includes("[ ≡ ]") && screen.includes("[ … ]") && screen.includes(changes) && screen.includes(placeholder));
+    terminal.click("[ ≡ ]");
+    await terminal.waitFor("a mouse-accessible close action in the drawer", screen => screen.includes("[ Close sidebar ]"));
+    terminal.click("[ Close sidebar ]");
+    await terminal.waitFor("the drawer to close by mouse", screen => !screen.includes(searchSessions) && screen.includes(placeholder));
+
+    terminal.resize(150, 36);
+    await terminal.waitFor("the wide sidebar docked again", screen => hasTitlebar(screen, hideSidebar) && screen.includes(searchSessions));
+    terminal.click(changes);
+    const hasReview = screen => screen.includes("Refresh changes") && screen.includes("example.ts")
+      && screen.includes("export const result = 'after';");
+    await terminal.waitFor("the wide review next to the saved reply and composer", screen =>
+      hasReview(screen) && screen.includes(reply) && screen.includes(placeholder));
+    terminal.click("[ Model ]");
+    await terminal.waitFor("a model dialog while Changes is docked", screen => screen.includes("Search models or providers"));
+    terminal.key("Escape");
+    await terminal.waitFor("the same docked review after dismissing the model dialog", screen =>
+      hasReview(screen) && screen.includes(reply) && !screen.includes("Search models or providers"));
+
+    terminal.resize(112, 36);
+    await terminal.waitFor("the same review over the narrow conversation", screen =>
+      hasTitlebar(screen, hideSidebar) && hasReview(screen) && !screen.includes(reply) && !screen.includes(placeholder));
+    terminal.click("[ Back to chat ]");
+    await terminal.waitFor("the previous reply and composer after closing review", screen =>
+      screen.includes(reply) && screen.includes(placeholder) && !hasReview(screen));
+    terminal.key("Enter");
+    await terminal.waitFor("reopening review from the focused Changes toggle", screen => hasReview(screen));
+    terminal.key("Escape");
+    await terminal.waitFor("the conversation after dismissing review with Escape", screen =>
+      screen.includes(reply) && screen.includes(placeholder) && !hasReview(screen));
+
     await terminal.waitFor("a folded shell tool card", screen => screen.includes("Shell ·") && !screen.includes(logMarker));
     terminal.click("Shell ·");
     await terminal.waitFor("the expanded shell log", screen => screen.includes(logMarker));
@@ -163,7 +289,7 @@ async function verify() {
     terminal.key("End");
     await terminal.waitFor("return to the latest reply", screen => screen.includes(reply));
 
-    terminal.click("[ New session ]");
+    terminal.click("[ + ]");
     await terminal.waitFor("a new-session draft", screen => screen.includes("What would you like to work on?")
       && screen.includes(placeholder) && screen.includes("Edit example") && !screen.includes("Untitled session"));
     terminal.paste(newPrompt);
@@ -194,7 +320,7 @@ async function verify() {
     await terminal.waitFor("the cancelled send from a scrolled position", screen => screen.includes("Cancelled"));
 
     await terminal.exit(130);
-    console.log("Terminal saved credentials before and after restart, trust prompt, Azure SSE, Durable tools, ownership, resize, images, session focus, folded logs, scrollbar drag, send autoscroll, and cancellation passed.");
+    console.log("Terminal project addition, saved workspace and credentials after restart, Azure SSE, Durable tools, ownership, responsive titlebar, sidebar, dialogs and review, images, session focus, folded logs, scrollbar drag, send autoscroll, and cancellation passed.");
   } finally {
     contender?.close();
     terminal?.close();

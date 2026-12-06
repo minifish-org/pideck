@@ -2,7 +2,7 @@
 import type { ModelOption, Thinking } from '../shared/api';
 import { modelKey } from './chat';
 import { readableError } from './conversation';
-import { Button, Column, Row, ScrollArea, Text, Textarea } from './jsx-runtime';
+import { Button, Column, Input, Row, ScrollArea, Text } from './jsx-runtime';
 
 export const thinkingLabels: Record<Thinking, string> = {
   off: 'Off', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Maximum',
@@ -74,7 +74,7 @@ export function ModelPickerView({ models, selected, thinking, query, resultsQuer
   }
 
   return <Column grow gap={1}>
-    <Textarea key="search" label="Search models" placeholder="Search models or providers…" value={query}
+    <Input key="search" label="Search models" placeholder="Search models or providers…" value={query}
       focusRequest={focusRequest} modelSearchReady={searchReady} onChange={onQuery}
       onSubmit={() => { if (searchReady && first) choose(first); }} />
     {(load?.pending || load?.error) && <Row key="load" gap={1} modelPicker={{ area: 'load', failed: Boolean(load.error) }}>

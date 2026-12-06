@@ -17,7 +17,9 @@ import { useModalOpen } from './modal-visibility';
 import { WorkspaceDivider } from './WorkspaceDivider';
 import { NavigationDivider } from './NavigationDivider';
 import { DesktopWorkspaceLayout, desktopSidebarWidth } from './WorkspaceLayout';
-import { WorkspacePanelButtons } from './WorkspacePanelButtons';
+import { DesktopWorkspaceHeader } from './WorkspaceHeader';
+import { WorkspaceHeader } from '../ui/WorkspaceHeader';
+import { navigationPlacement, toggleWorkspaceNavigation, toggleWorkspaceTools, workspacePlacement } from '../ui/WorkspaceView';
 import { emptyDraft, newSessionDraft, openStoredDrafts, readPreferences, retainKeys, saveDrafts, savePreferences, without } from './preferences';
 import type { Draft, ReadingPosition } from './preferences';
 import { createWorkspace } from '../ui/workspace';
@@ -96,9 +98,11 @@ function Desktop({ initialDrafts }: { initialDrafts: Awaited<ReturnType<typeof o
   const [opening, setOpening] = useState(false);
   const { navigation } = preferences;
   const projectId = project?.id;
-  const drawerOpen = compactNavigation && drawerRequested && Boolean(project);
-  const dockedNavigation = !compactNavigation && navigation && Boolean(project);
-  const showNavigation = drawerOpen || dockedNavigation;
+  const navigationState = { wide: !compactNavigation, preferred: navigation, requested: drawerRequested };
+  const navigationPosition = project ? navigationPlacement(navigationState) : 'hidden';
+  const drawerOpen = navigationPosition === 'overlay';
+  const dockedNavigation = navigationPosition === 'docked';
+  const showNavigation = navigationPosition !== 'hidden';
   const isExpanded = (id: string) => projectExpansion[id] ?? id === projectId;
   const sessionScope = projects?.filter(item => searching || item.id === projectId || item.id === removalBlock?.target.projectId
     || (showNavigation && isExpanded(item.id)))
@@ -115,12 +119,13 @@ function Desktop({ initialDrafts }: { initialDrafts: Awaited<ReturnType<typeof o
   const canCreateSession = canUseWorkspace && Boolean(sessions);
   const showProviders = savedConnectionsPending || models.some(({ configured }) => configured) || !session;
   const reviewOpen = Boolean(activeReview?.visible);
-  const reviewOverlaysChat = !canSplitWorkspace && reviewOpen;
   const terminalVisible = Boolean(projectId && terminals[projectId] && !reviewOpen);
-  const terminalOverlaysChat = !canSplitWorkspace && terminalVisible;
   const toolsOpen = reviewOpen || terminalVisible;
-  const toolsDocked = canSplitWorkspace && toolsOpen;
-  const toolsOverlay = !canSplitWorkspace && toolsOpen;
+  const toolsPosition = workspacePlacement(toolsOpen, canSplitWorkspace);
+  const toolsDocked = toolsPosition === 'docked';
+  const toolsOverlay = toolsPosition === 'overlay';
+  const reviewOverlaysChat = toolsOverlay && reviewOpen;
+  const terminalOverlaysChat = toolsOverlay && terminalVisible;
   const sessionActivity = useSessionActivity();
   const nativeModalOpen = useModalOpen();
   const selectionRef = useRef({ projectId, sessionId: session?.id });
@@ -224,18 +229,18 @@ function Desktop({ initialDrafts }: { initialDrafts: Awaited<ReturnType<typeof o
   }, [removalFocus, projectId, sessionId, sessionLists]);
 
   function toggleNavigation() {
-    if (drawerOpen) {
-      closeDrawer(true);
-      return;
-    }
     if (compactNavigation) {
-      setDrawerRequested(true);
+      const { requested } = toggleWorkspaceNavigation(navigationState);
+      if (!requested) document.getElementById('toggle-navigation')?.focus();
+      setDrawerRequested(requested);
       return;
     }
     if (showNavigation && document.activeElement?.closest('.navigation, .navigation-divider')) {
       document.getElementById('toggle-navigation')?.focus();
     }
-    setPreferences((current) => ({ ...current, navigation: !current.navigation }));
+    setPreferences((current) => ({
+      ...current, navigation: toggleWorkspaceNavigation({ ...navigationState, preferred: current.navigation }).preferred,
+    }));
   }
 
   function closeDrawer(restoreFocus = false) {
@@ -537,8 +542,7 @@ function Desktop({ initialDrafts }: { initialDrafts: Awaited<ReturnType<typeof o
 
   function toggleTerminal() {
     if (!project || removingProject) return;
-    closeDrawer();
-    if (terminalVisible) {
+    if (!toggleWorkspaceTools(terminalVisible, closeDrawer)) {
       closeTerminal(project.id);
       return;
     }
@@ -549,9 +553,8 @@ function Desktop({ initialDrafts }: { initialDrafts: Awaited<ReturnType<typeof o
 
   function toggleReview() {
     if (!project || removingProject) return;
-    closeDrawer();
     const trigger = document.getElementById('toggle-review');
-    if (reviewOpen) {
+    if (!toggleWorkspaceTools(reviewOpen, closeDrawer)) {
       reviewOpener.current = trigger;
       closeReview();
       return;
@@ -711,41 +714,20 @@ function Desktop({ initialDrafts }: { initialDrafts: Awaited<ReturnType<typeof o
     });
   }, [api, opening, modalOpen, canCreateSession, projectId, projects?.length, canUseWorkspace, showNavigation, reviewOpen, terminalVisible]);
 
-  const panelControls = project && <WorkspacePanelButtons reviewOpen={reviewOpen} terminalVisible={terminalVisible}
-    disabled={Boolean(removingProject)} reviewTitle={`${reviewOpen ? 'Hide changes' : 'Show project changes'} (${modifier}${shift}D)`}
-    terminalTitle={`${terminalVisible ? 'Hide terminal' : 'Show terminal'} (${isMac ? '⌘⇧T' : 'Ctrl+`'})`}
-    onReview={toggleReview} onTerminal={toggleTerminal} />;
-
   return (
     <div className={`app${isMac ? ' app--mac' : ''}${dockedNavigation ? ' app--nav' : ''}${drawerOpen ? ' app--drawer' : ''}${toolsDocked ? ' app--tools-docked' : ''}`} ref={app} style={{ "--nav-default-width": `${desktopSidebarWidth}px` } as CSSProperties}>
-      <header className="titlebar" onKeyDown={(event) => {
-        if (drawerOpen && event.key === 'Escape') closeDrawer(true);
-      }}>
-        <div className="titlebar-leading">
-          {!project && <div className="wordmark"><Icon name="mark" /> Pideck</div>}
-          {project && <button className="icon-button panel-toggle" id="toggle-navigation" type="button"
-            aria-label={showNavigation ? 'Hide sidebar' : 'Show sidebar'} aria-controls={showNavigation ? 'workspace-navigation' : undefined}
-            title={`${showNavigation ? 'Hide' : 'Show'} sidebar (${modifier}${shift}B)`} aria-expanded={showNavigation}
-            onClick={toggleNavigation}><Icon name="sidebar" /></button>}
-        </div>
-        <div className="titlebar-content">
-          <div className="title-context">
-            {project && <div className="workspace-title">
-              {!showNavigation && session && <span className="workspace-title-project" title={project.directory}>{project.name}</span>}
-              {session ? renaming?.sessionId === session.id && renaming.source === 'titlebar'
-                ? <SessionName key={session.id} title={session.title} onFinish={finishRename} />
-                : <button type="button" className="workspace-title-current session-title-button" id="rename-current-session"
-                    title={`Rename session “${session.title}”`} aria-label={`Rename session ${session.title}`}
-                    onClick={() => setRenaming({ projectId: project.id, sessionId: session.id, source: 'titlebar' })}>
-                    {session.title}
-                  </button>
-                : <span className="workspace-title-current" title={project.directory}>{project.name}</span>}
-            </div>}
-          </div>
-          {panelControls}
-        </div>
-      </header>
-      <DesktopWorkspaceLayout navigation={showNavigation ? WorkspaceNavigation({
+      <DesktopWorkspaceLayout header={WorkspaceHeader({
+        project, session, navigationVisible: showNavigation, onToggleNavigation: project && toggleNavigation,
+        onRenameSession: project && session && (() => setRenaming({ projectId: project.id, sessionId: session.id, source: 'titlebar' })),
+        changesOpen: reviewOpen, onToggleChanges: project && toggleReview,
+        terminalOpen: terminalVisible, onToggleTerminal: project && toggleTerminal, toolsDisabled: Boolean(removingProject),
+      })} renderHeader={tree => <DesktopWorkspaceHeader tree={tree} directory={project?.directory}
+        navigationShortcut={`${modifier}${shift}B`} changesShortcut={`${modifier}${shift}D`}
+        terminalShortcut={isMac ? '⌘⇧T' : 'Ctrl+`'}
+        renameInput={session && renaming?.sessionId === session.id && renaming.source === 'titlebar'
+          ? <SessionName key={session.id} title={session.title} onFinish={finishRename} /> : undefined}
+        onKeyDown={event => { if (drawerOpen && event.key === 'Escape') closeDrawer(true); }} />}
+      navigation={showNavigation ? WorkspaceNavigation({
         projects, sessionLists, projectId, sessionId, drafts, activity: sessionActivity, projectsError, sessionErrors,
         isExpanded,
         onToggleProject: (id, expanded) => setProjectExpansion(current => ({ ...current, [id]: expanded })),
@@ -795,7 +777,7 @@ function Desktop({ initialDrafts }: { initialDrafts: Awaited<ReturnType<typeof o
         <NavigationDivider sizingTarget={app} visible={dockedNavigation} preferred={preferences.navigationWidth}
           onResize={navigationWidth => setPreferences(current => current.navigationWidth === navigationWidth
             ? current : { ...current, navigationWidth })} />
-      </>} conversation={<section className={`workspace${toolsDocked ? ' workspace--tools-docked' : ''}${toolsOverlay ? ' workspace--tools-overlay' : ''}`} aria-label="Workspace"
+      </>} renderWorkspace={body => <section className={`workspace${toolsDocked ? ' workspace--tools-docked' : ''}${toolsOverlay ? ' workspace--tools-overlay' : ''}`} aria-label="Workspace"
           ref={workspace} inert={drawerOpen}>
           {error && <div className="notice" id="workspace-notice" tabIndex={-1} role="alert"><Icon name="alert" /><span>{error}</span>
             <button className="icon-button" type="button" aria-label="Dismiss message" onClick={() => setError(undefined)}><Icon name="close" /></button>
@@ -820,8 +802,11 @@ function Desktop({ initialDrafts }: { initialDrafts: Awaited<ReturnType<typeof o
               <Icon name="close" />
             </button>
           </div>}
-          <div className="workspace-main">
-            <div className="workspace-conversation" inert={toolsOverlay}>
+          <div className="workspace-main">{body}</div>
+          <WorkspaceDivider workspace={workspace} sizingTarget={app} visible={toolsDocked} />
+        </section>}
+        conversation={(
+          <div className="workspace-conversation" inert={toolsOverlay}>
               {!project
                 ? projectsError
                   ? <EmptyScene icon="folderPlus" title="Couldn’t load projects">
@@ -857,8 +842,10 @@ function Desktop({ initialDrafts }: { initialDrafts: Awaited<ReturnType<typeof o
                           disabled={recoveringHost} onClick={() => void recoverHost()}>Retry loading sessions</button>
                       </EmptyScene>
                     : <div className="workspace-loading" role="status">Loading sessions…</div>}
-            </div>
-            <div className="workspace-tools" id="workspace-tools" hidden={!toolsOpen} data-docked={toolsDocked || undefined}>
+          </div>
+        )}
+        tools={(
+          <div className="workspace-tools" id="workspace-tools" hidden={!toolsOpen} data-docked={toolsDocked || undefined}>
               {project && activeReview && <Suspense key={`review:${project.id}`} fallback={reviewOpen && <div className="panel-loading panel-loading--review" role="status">Opening review…</div>}>
                 <ReviewPanel project={project} visible={reviewOpen} overlay={reviewOverlaysChat} selectedPath={activeReview.path} selectedPatch={activeReview.patch} selectedLine={activeReview.line}
                   onSelectWorkingTreeFile={selectWorkingTreeFile}
@@ -872,10 +859,8 @@ function Desktop({ initialDrafts }: { initialDrafts: Awaited<ReturnType<typeof o
                     onClose={() => closeTerminal(item.id)} onExit={closeTerminal} />
                 </Suspense>;
               })}
-            </div>
           </div>
-          <WorkspaceDivider workspace={workspace} sizingTarget={app} visible={toolsDocked} />
-        </section>} />
+        )} />
       {navigationMenu && <NavigationMenu target={navigationMenu} onClose={closeNavigationMenu}
         onDetails={navigationMenu.selection.sessionId ? () => showSessionDetails(navigationMenu) : undefined}
         onRemove={() => {

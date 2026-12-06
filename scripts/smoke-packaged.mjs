@@ -317,13 +317,20 @@ async function verifyNativeUpdateMenu(app) {
   assert.deepEqual(results.available.opened, ["https://github.com/minifish-org/pideck/releases/tag/v999.0.0"]);
 }
 
-async function verifyNativeTitlebar(app, page) {
-  if (process.platform !== "darwin") return;
+async function verifyWorkspaceTitlebar(app, page) {
+  const isMac = process.platform === "darwin";
   const { bounds, minimum, position } = await app.evaluate(({ BrowserWindow }) => {
     const window = BrowserWindow.getAllWindows()[0];
-    return { bounds: window.getBounds(), minimum: window.getMinimumSize(), position: window.getWindowButtonPosition() };
+    return { bounds: window.getBounds(), minimum: window.getMinimumSize(), position: process.platform === "darwin" ? window.getWindowButtonPosition() : undefined };
   });
-  assert.deepEqual(position, { x: 20, y: 21 });
+  if (isMac) assert.deepEqual(position, { x: 20, y: 21 });
+  const header = page.locator(".titlebar");
+  const navigation = page.getByRole("complementary", { name: "Workspace navigation" });
+  const show = header.getByRole("button", { name: "Show sidebar", exact: true });
+  const hide = header.getByRole("button", { name: "Hide sidebar", exact: true });
+  const title = header.getByText("smoke-project", { exact: true });
+  const changes = header.getByRole("button", { name: "Changes", exact: true });
+
   async function measure(width, docked, inset) {
     await page.waitForFunction(({ width, docked, inset }) => {
       const overlay = navigator.windowControlsOverlay;
@@ -346,21 +353,47 @@ async function verifyNativeTitlebar(app, page) {
       };
     });
   }
-  const wide = await measure(bounds.width, true);
+  const wide = isMac ? await measure(bounds.width, true) : undefined;
   try {
+    await hide.click();
+    await navigation.waitFor({ state: "detached" });
+    await title.waitFor();
+    await changes.waitFor();
+    assert.equal(await show.getAttribute("aria-expanded"), "false");
+    await show.click();
+    await navigation.waitFor();
+    await page.locator(".app.app--nav").waitFor();
+    assert.equal(await hide.getAttribute("aria-expanded"), "true");
+    await mkdir("output/playwright", { recursive: true });
+    await page.screenshot({ path: "output/playwright/pideck-workspace-wide.png" });
+
     await app.evaluate(({ BrowserWindow }, size) => BrowserWindow.getAllWindows()[0].setSize(...size), minimum);
     // AppKit can report an intermediate button inset before the overlay settles.
-    const narrow = await measure(minimum[0], false, wide.nativeInset);
-    for (const chrome of [wide, narrow]) {
-      assert.ok(chrome.nativeInset > 0 && chrome.buttonX - chrome.nativeInset >= 8);
-      assert.ok(Math.abs(chrome.titlebarHeight - chrome.nativeHeight) <= 1);
-      assert.ok(Math.abs(chrome.buttonCenterY - chrome.nativeHeight / 2) <= 1);
+    if (wide) {
+      const narrow = await measure(minimum[0], false, wide.nativeInset);
+      for (const chrome of [wide, narrow]) {
+        assert.ok(chrome.nativeInset > 0 && chrome.buttonX - chrome.nativeInset >= 8);
+        assert.ok(Math.abs(chrome.titlebarHeight - chrome.nativeHeight) <= 1);
+        assert.ok(Math.abs(chrome.buttonCenterY - chrome.nativeHeight / 2) <= 1);
+      }
+      assert.ok(Math.abs(wide.sidebarAlignment) <= 1);
+      assert.ok(Math.abs(narrow.buttonX - narrow.nativeInset - 8) <= 1);
     }
-    assert.ok(Math.abs(wide.sidebarAlignment) <= 1);
-    assert.ok(Math.abs(narrow.buttonX - narrow.nativeInset - 8) <= 1);
+
+    await navigation.waitFor({ state: "detached" });
+    await show.click();
+    await page.locator(".app.app--drawer").waitFor();
+    await navigation.waitFor();
+    await title.waitFor();
+    await changes.waitFor();
+    await page.screenshot({ path: "output/playwright/pideck-workspace-narrow-sidebar.png" });
+    await navigation.locator("#nav-open-project").press("Escape");
+    await navigation.waitFor({ state: "detached" });
+    assert.equal(await show.evaluate(button => document.activeElement === button), true);
   } finally {
     await app.evaluate(({ BrowserWindow }, bounds) => BrowserWindow.getAllWindows()[0].setBounds(bounds), bounds);
-    await measure(bounds.width, true, wide.nativeInset);
+    if (wide) await measure(bounds.width, true, wide.nativeInset);
+    await navigation.waitFor();
   }
 }
 
@@ -496,7 +529,8 @@ try {
     defaultNavigationWidth);
   assert.equal(await prompt.inputValue(), "Edit example.ts and verify it.");
   assert.deepEqual(await command("session:list", { projectId }), []);
-  await verifyNativeTitlebar(app, page);
+  await verifyWorkspaceTitlebar(app, page);
+  assert.equal(await prompt.inputValue(), "Edit example.ts and verify it.");
   await prompt.blur();
   await clickNativeMenu(app, "focus-composer");
   await page.waitForFunction(() => document.activeElement?.id === "prompt");
@@ -960,6 +994,7 @@ try {
   await changesToggle.click();
   await review.getByRole("button", { name: "Back to chat" }).waitFor();
   await terminalRegion.waitFor({ state: "hidden" });
+  await page.screenshot({ path: "output/playwright/pideck-workspace-narrow-changes.png" });
   await terminalToggle.click();
   await review.waitFor({ state: "detached" });
   await terminalRegion.getByRole("button", { name: "Back to chat" }).waitFor();

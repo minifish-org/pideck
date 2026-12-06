@@ -49,6 +49,7 @@ function moveThumb(bar: Scrollbar, drag: Drag, y: number) {
 
 interface RenderedArea {
   generation: number;
+  trapped: boolean;
   request?: number;
   bar?: Scrollbar;
 }
@@ -61,7 +62,7 @@ export function createTerminalScroll() {
     draw(frame: Frame, rect: Rect, options: AreaOptions, content: (offset: number, focused: boolean) => void) {
       const { id, label, total, followEnd, scrollToEnd } = options;
       const previousRequest = areas.get(id)?.request;
-      const area: RenderedArea = { generation: frame.generation, request: scrollToEnd };
+      const area: RenderedArea = { generation: frame.generation, request: scrollToEnd, trapped: frame.trapDepth > 0 };
       areas.set(id, area);
       ScrollArea.Root(frame, { id, label, total, stickToEnd: followEnd }, (root) => {
         ScrollArea.Viewport(root, rect, (viewport) => {
@@ -102,7 +103,7 @@ export function createTerminalScroll() {
       }
       if (!drag) return;
       const area = areas.get(drag.id);
-      if (!area?.bar) {
+      if (!area?.bar || area.trapped !== (frame.trapDepth > 0)) {
         drag = undefined;
         return;
       }

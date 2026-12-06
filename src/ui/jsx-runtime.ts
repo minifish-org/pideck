@@ -36,7 +36,7 @@ export interface LayoutProps {
   size?: number;
   grow?: boolean;
   gap?: number;
-  variant?: "shell" | "sidebar" | "main" | "header" | "composer" | "message" | "user-message" | "tool" | "transcript";
+  variant?: "shell" | "sidebar" | "main" | "tools" | "header" | "composer" | "message" | "user-message" | "tool" | "transcript";
 }
 
 interface TextProps {
@@ -58,8 +58,16 @@ interface ScrollAreaProps {
   chat?: { empty: boolean };
 }
 
+export interface DialogProps {
+  children: UiNode[];
+  title?: string;
+  placement?: "center" | "navigation";
+  onClose: () => boolean | void;
+}
+
 export interface ButtonProps {
   label: string;
+  compactLabel?: string;
   focusRequest?: number;
   onPress: () => void;
   attachmentAction?: "choose" | "manage" | "remove" | "restore" | "discard";
@@ -112,7 +120,9 @@ export type UiNode =
   | Element<"markdown", MarkdownProps>
   | Element<"image", ImageProps>
   | Element<"scrollarea", ScrollAreaProps>
+  | Element<"dialog", DialogProps>
   | Element<"button", ButtonProps>
+  | Element<"input", TextareaProps>
   | Element<"textarea", TextareaProps>;
 
 type Child = UiNode | readonly Child[] | "" | false | null | undefined;
@@ -135,7 +145,11 @@ export const Image = (props: ImageProps): UiNode => ({ kind: "image", props });
 export const ScrollArea = (props: WithChildren<ScrollAreaProps>): UiNode => ({
   kind: "scrollarea", props: { ...props, children: childrenOf(props.children) },
 });
+export const Dialog = (props: WithChildren<DialogProps>): UiNode => ({
+  kind: "dialog", props: { ...props, children: childrenOf(props.children) },
+});
 export const Button = (props: ButtonProps): UiNode => ({ kind: "button", props });
+export const Input = (props: TextareaProps): Element<"input", TextareaProps> => ({ kind: "input", props });
 export const Textarea = (props: TextareaProps): Element<"textarea", TextareaProps> => ({ kind: "textarea", props });
 
 export function jsx<Props>(component: (props: Props) => UiNode, props: Props, key?: string | number): UiNode {

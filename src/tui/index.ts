@@ -1,6 +1,5 @@
 import { realpath } from "node:fs/promises";
 import { resolve } from "node:path";
-import { createInterface } from "node:readline/promises";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { matchesShortcut, runApp } from "tui";
@@ -8,18 +7,17 @@ import { Workspace } from "./TerminalWorkspaceView";
 import { createTerminalController } from "./controller";
 import { createTerminalView } from "./renderer";
 import { createTerminalWorkspace, defaultTerminalWorkspaceDirectory } from "./workspace";
-import type { TerminalWorkspace } from "./workspace";
 
 const help = `Usage: npm run start:tui -- [project-directory] [options]
 
-  -p, --project <path>    Open a local project folder
-  --trust                Register the specified folder as trusted without a prompt
+  -p, --project <path>    Select a saved project by directory
   --session <id>          Open a session from the selected project
   --model <provider/id>   Choose a configured model
   --data-dir <path>       Use a different local workspace directory
   --env-only             Use environment credentials without reading the saved credentials file
   -h, --help             Show usage
 
+Choose Add project in the TUI to register a new directory.
 Tab changes focus. Use the wheel or arrow keys in the conversation to scroll.
 Enter sends a message. Shift+Enter or Ctrl+J inserts a newline.
 Escape closes an open workspace panel.
@@ -47,34 +45,12 @@ function openTerminalView(view: Parameters<typeof runApp>[0]["view"], closePanel
   return { terminal, dispose: () => process.off("SIGCONT", resume) };
 }
 
-async function chooseProject(workspace: TerminalWorkspace, input: string, trust: boolean, signal: AbortSignal) {
-  const directory = await realpath(resolve(input));
-  signal.throwIfAborted();
-  if (trust) return workspace.addProject(directory);
-  const projects = await workspace.invoke("project:list");
-  const existing = projects.find(project => project.directory === directory);
-  if (existing) return existing;
-
-  const prompt = createInterface({ input: process.stdin, output: process.stdout, terminal: false });
-  try {
-    const reply = await prompt.question(
-      `Trust ${JSON.stringify(directory)} and allow the agent to run commands there? [y/N] `,
-      { signal },
-    );
-    if (!/^(?:y|yes)$/i.test(reply.trim())) return;
-    return workspace.addProject(directory);
-  } finally {
-    prompt.close();
-  }
-}
-
 async function runTerminal(args: string[]) {
   const { positionals, values } = parseArgs({
     args,
     allowPositionals: true,
     options: {
       project: { type: "string", short: "p" },
-      trust: { type: "boolean" },
       session: { type: "string" },
       model: { type: "string" },
       "data-dir": { type: "string" },
@@ -86,11 +62,10 @@ async function runTerminal(args: string[]) {
     process.stdout.write(help);
     return;
   }
-  if (positionals.length > 1 || (positionals.length && values.project)) {
+  if (positionals.length > 1 || (positionals.length && values.project !== undefined)) {
     throw new Error("Specify one project directory.");
   }
   const projectPath = values.project ?? positionals[0];
-  if (values.trust && !projectPath) throw new Error("--trust requires a project directory.");
   if (values.model !== undefined && !/^[^/]+\/.+/.test(values.model)) {
     throw new Error("--model requires provider/id.");
   }
@@ -112,21 +87,30 @@ async function runTerminal(args: string[]) {
     const host = await createTerminalWorkspace({ dataDir, envOnly: values["env-only"] });
     try {
       cancellation.signal.throwIfAborted();
-      const project = projectPath ? await chooseProject(host, projectPath, values.trust === true, cancellation.signal) : undefined;
-      if (projectPath && !project) return;
+      let projectId: string | undefined;
+      if (projectPath !== undefined) {
+        const directory = await realpath(projectPath).catch(() => undefined);
+        cancellation.signal.throwIfAborted();
+        const project = directory && (await host.invoke("project:list")).find(item => item.directory === directory);
+        if (!project) throw new Error("Project is not in this workspace. Open Pideck and choose Add project.");
+        projectId = project.id;
+      }
       const workspace = createTerminalController(host, {
-        dataDir, projectId: project?.id, sessionId: values.session, modelKey: values.model,
+        dataDir, projectId, sessionId: values.session, modelKey: values.model,
       });
       try {
         await workspace.start();
         cancellation.signal.throwIfAborted();
-        const view = createTerminalView(() => Workspace({ state: workspace.getState(), actions: workspace.actions }));
-        const { terminal, dispose } = openTerminalView(view, workspace.actions.closePanel);
+        const view = createTerminalView(columns => {
+          workspace.actions.setViewport(columns);
+          return Workspace({ state: workspace.getState(), actions: workspace.actions });
+        });
+        const { terminal, dispose } = openTerminalView(view, workspace.actions.closeChangesOnEscape);
         let clock: ReturnType<typeof setInterval> | undefined;
         function redraw() {
-          const { conversation, panel, run } = workspace.getState();
+          const { conversation, run } = workspace.getState();
           const timing = conversation.view;
-          if (!panel && run.showRunClock && timing?.runStartedAt !== undefined && timing.runEndedAt === undefined) {
+          if (run.showRunClock && timing?.runStartedAt !== undefined && timing.runEndedAt === undefined) {
             clock ??= setInterval(terminal.redraw, 1_000);
           } else if (clock) {
             clearInterval(clock);

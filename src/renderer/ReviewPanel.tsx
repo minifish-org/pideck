@@ -460,7 +460,7 @@ function ProjectReview({ project, visible, overlay, onClose, selectedPath, selec
       }
       return <button type="button" className="workspace-action" onClick={onPress}>{label}</button>;
     }
-    if (node.kind === "textarea") return <div className="workspace-file-filter">
+    if (node.kind === "input") return <div className="workspace-file-filter">
       <input type="search" value={node.props.value} placeholder={node.props.placeholder} aria-label={node.props.label}
         onChange={event => node.props.onChange(event.target.value)} onKeyDown={event => {
           if (event.key === "ArrowDown") {

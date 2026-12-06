@@ -86,7 +86,7 @@ export function ModelPicker({ id, models, selected, label, description, thinking
     } : undefined,
   }) : undefined;
   const content = tree?.kind === 'column' ? tree.props.children : [];
-  const field = content.find(node => node.kind === 'textarea')?.props;
+  const field = content.find(node => node.kind === 'input')?.props;
   const loadRow = content.find(node => node.kind === 'row');
   const loadSection = loadRow?.props.modelPicker;
   const loadText = loadRow?.props.children.find(node => node.kind === 'column')?.props.children.find(node => node.kind === 'text');

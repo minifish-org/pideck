@@ -57,13 +57,13 @@ test('shared model search uses provider keys and waits for the visible query bef
     onThinkingChange: (value: Thinking) => thinking.push(value), onClose: () => { closed++; },
   };
   const pending = descendants(ModelPickerView({ ...options, query: 'other-account', resultsQuery: 'first-account' }));
-  pending.find(node => node.kind === 'textarea')?.props.onSubmit();
+  pending.find(node => node.kind === 'input')?.props.onSubmit();
   assert.deepEqual(chosen, []);
 
   const matched = descendants(ModelPickerView({ ...options, query: 'other-account another' }));
   assert.deepEqual(matched.filter(node => node.kind === 'button' && node.props.modelPicker)
     .map(node => node.kind === 'button' && node.props.label), ['Secondary']);
-  matched.find(node => node.kind === 'textarea')?.props.onSubmit();
+  matched.find(node => node.kind === 'input')?.props.onSubmit();
   assert.deepEqual(chosen, [secondary.id]);
   assert.equal(closed, 1);
 

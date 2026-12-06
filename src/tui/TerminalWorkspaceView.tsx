@@ -4,13 +4,14 @@ import { conversationHasContent, modelKey } from "../ui/chat";
 import { ConversationView } from "../ui/ConversationView";
 import { canAddDraftImages, draftImagesBusy } from "../ui/draft-attachments";
 import { AttachmentRecovery, ChooseAttachments, DraftAttachmentList, ManageAttachments } from "../ui/DraftAttachments";
-import { Button, Column, Row, ScrollArea, Text, Textarea } from "../ui/jsx-runtime";
+import { Button, Column, Dialog, Input, ScrollArea, Text } from "../ui/jsx-runtime";
 import { ReviewView } from "../ui/ReviewView";
 import { ModelPickerView } from "../ui/ModelPickerView";
 import { QueuedMessagesView } from "../ui/QueuedMessagesView";
 import { SessionDetailsView } from "../ui/SessionDetailsView";
 import { searchSessions } from "../ui/session-search";
 import { WorkspaceNavigation } from "../ui/WorkspaceNavigation";
+import { WorkspaceHeader } from "../ui/WorkspaceHeader";
 import { WorkspaceView } from "../ui/WorkspaceView";
 import type { TerminalController } from "./controller";
 
@@ -42,33 +43,30 @@ function Panel({ state, actions, panel }: { state: State; actions: Actions; pane
         : <Button label={executing ? "Removing…" : "Remove project"} disabled={pending || !plan} onPress={actions.submitProjectRemoval} />}
     </Column>;
   }
-  if (kind === "changes" && state.review && state.reviewState) return <ScrollArea key={kind} label="Changes" grow>
-    <ReviewView state={state.reviewState} review={state.review} onClose={actions.closePanel}
-      closeFocus={focusRequest} showRefresh refresh={actions.refreshChanges} selectFile={actions.selectReviewFile}
-      previewPath={state.reviewFile?.path} filePreview={{
-        input: state.reviewFileInput, text: state.reviewFile?.text, line: state.reviewFile?.line,
-        loading: state.openingReviewFile, error: state.reviewFileError,
-        onOpen: actions.showReviewFileInput, onClose: actions.closeReviewFile, onChange: actions.setReviewFileInput,
-        onSubmit: () => { void actions.openReviewFile(); },
-      }} />
-  </ScrollArea>;
   const { session, conversation: { view }, scope, composer, draft } = state;
-  const back = <Button label="Back" focusRequest={kind === "queued" || kind === "changes" ? focusRequest : undefined}
+  const back = <Button label="Back" focusRequest={kind === "queued" ? focusRequest : undefined}
     onPress={actions.closePanel} />;
   const titles = {
     search: "Search sessions", session: session ? "Session actions" : "Project actions", rename: "Rename session", remove: "Delete session",
-    models: "Choose a model", queued: "Queued messages", changes: "Changes",
-    attachments: "Draft images",
+    models: "Choose a model", queued: "Queued messages",
+    attachments: "Draft images", "project-add": "Add project",
   };
   const submit = () => { void actions.submitSessionPanel(); };
   let inputField;
   let body;
 
   switch (kind) {
+    case "project-add": {
+      const open = () => { void actions.submitProject(); };
+      inputField = <Input label="Project directory" value={input} placeholder="Project directory"
+        maxLength={4096} readOnly={pending} focusRequest={focusRequest} onChange={actions.setPanelInput} onSubmit={open} />;
+      body = <Button label={pending ? "Opening…" : "Open project"} variant="primary" disabled={pending || !input.trim()} onPress={open} />;
+      break;
+    }
     case "search": {
       const results = searchSessions(state.projects ?? [], state.sessionLists, input);
       const select = ({ project, session }: (typeof results)[number]) => actions.selectSessionFrom(project.id, session.id);
-      inputField = <Textarea label="Search sessions" value={input} placeholder="Search by session or project"
+      inputField = <Input label="Search sessions" value={input} placeholder="Search by session or project"
         focusRequest={focusRequest} onChange={actions.setPanelInput} onSubmit={() => { if (results[0]) select(results[0]); }} />;
       body = results.length ? results.map(result =>
         <Button key={result.session.id} variant="session" label={`${result.session.title} · ${result.project.name}`} onPress={() => select(result)} />)
@@ -85,7 +83,7 @@ function Panel({ state, actions, panel }: { state: State; actions: Actions; pane
       </Column>;
       break;
     case "rename":
-      inputField = <Textarea label="Session title" value={input} readOnly={pending} focusRequest={focusRequest}
+      inputField = <Input label="Session title" value={input} readOnly={pending} focusRequest={focusRequest}
         onChange={actions.setPanelInput} onSubmit={submit} />;
       body = <Button label="Save title" variant="primary" disabled={pending || !sessionTitle(input)} onPress={submit} />;
       break;
@@ -110,7 +108,7 @@ function Panel({ state, actions, panel }: { state: State; actions: Actions; pane
       const supported = Boolean(composer.canAttach && composer.model?.supportsImages);
       const canAdd = canAddDraftImages(draft, supported);
       const disabled = draftImagesBusy(draft);
-      if (canAdd) inputField = <Textarea label="PNG or JPEG path" value={input} placeholder="PNG or JPEG path"
+      if (canAdd) inputField = <Input label="PNG or JPEG path" value={input} placeholder="PNG or JPEG path"
         readOnly={disabled} focusRequest={focusRequest} onChange={actions.setPanelInput} onSubmit={actions.attachImage} />;
       body = <Column gap={1}>
         {canAdd && <ChooseAttachments draft={draft} supported={supported} ready={Boolean(input.trim())} onChoose={actions.attachImage} />}
@@ -140,6 +138,21 @@ function Panel({ state, actions, panel }: { state: State; actions: Actions; pane
   </Column>;
 }
 
+function Changes({ state, actions }: { state: State; actions: Actions }) {
+  const { changes, reviewState } = state;
+  if (!changes || !reviewState) return null;
+  const { file, fileInput, error, requestId, focusRequest, review } = changes;
+  return <ScrollArea key="changes" label="Changes" grow>
+    <ReviewView state={reviewState} review={review} onClose={actions.closeChanges}
+      closeFocus={focusRequest} showRefresh refresh={actions.refreshChanges} selectFile={actions.selectReviewFile}
+      previewPath={file?.path} filePreview={{ input: fileInput, text: file?.text, line: file?.line,
+        loading: Boolean(requestId), error,
+        onOpen: actions.showReviewFileInput, onClose: actions.closeReviewFile, onChange: actions.setReviewFileInput,
+        onSubmit: () => { void actions.openReviewFile(); },
+      }} />
+  </ScrollArea>;
+}
+
 export function Workspace({ state, actions }: { state: State; actions: Actions }) {
   const { project, session, projects, sessionLists, conversation, selection, composer, draft, loading, run, error, scope } = state;
   const { view } = conversation;
@@ -153,24 +166,34 @@ export function Workspace({ state, actions }: { state: State; actions: Actions }
     onSelectProject={actions.selectProject} onSelectSession={actions.selectSessionFrom} onToggleProject={actions.toggleProject}
     canCreateSession={id => Boolean(sessionLists[id])} onNewSession={actions.newSession} canSearch={Boolean(projects?.length)}
     onSearch={() => void actions.openPanel("search")} onRetryProjects={actions.refreshProjects} onRetrySessions={actions.refreshSessions}
-    newSessionInToolbar />;
-  if (state.panel) return <WorkspaceView navigation={navigation} conversation={<Panel state={state} actions={actions} panel={state.panel} />} />;
-
-  return <WorkspaceView navigation={navigation} conversation={<Column grow>
-    <Column variant="header">
-      <Text variant="title">{session?.title ?? project?.name ?? "Open a project folder"}</Text>
-      <Row>
-        <Column grow><Text variant="hint">{[model?.name, "Wheel or drag scrollbar"].filter(Boolean).join(" · ")}</Text></Column>
-        {project && <Button label="Changes" onPress={() => void actions.openPanel("changes")} />}
-        {project && <Button label="Actions" onPress={() => void actions.openPanel("session")} />}
-      </Row>
-    </Column>
+    openProjectLabel="Add project" onOpenProject={() => void actions.openPanel("project-add")} />;
+  const { navigationMode, changesMode } = state;
+  const header = <WorkspaceHeader project={project} session={session} navigationVisible={navigationMode !== "hidden"}
+    onToggleNavigation={project && actions.toggleNavigation} navigationFocus={state.navigationFocus}
+    onRenameSession={session && (() => void actions.openPanel("rename"))}
+    changesOpen={changesMode !== "hidden"} changesFocus={state.changesFocus} onToggleChanges={project && actions.toggleChanges}
+    onSessionActions={project && (() => void actions.openPanel("session"))} />;
+  const changes = state.changes && <Changes state={state} actions={actions} />;
+  const overlay = navigationMode === "overlay"
+    ? <Dialog key="project-drawer" placement="navigation" onClose={actions.closeNavigation}>
+      <Column grow gap={1}>
+        <Button label="Close sidebar" onPress={actions.closeNavigation} />
+        {navigation}
+      </Column>
+    </Dialog>
+    : state.panel
+      ? <Dialog key={state.panel.kind} onClose={actions.closePanel}>
+        <Panel state={state} actions={actions} panel={state.panel} />
+      </Dialog>
+      : undefined;
+  const chat = <Column grow>
     {state.notice ? <Text variant="status">{state.notice}</Text> : null}
+    {!project && <Button label="Add project" variant="primary" onPress={() => void actions.openPanel("project-add")} />}
     <ConversationView key="conversation" view={view} selection={selection} api={state.api}
       transcript={{
         key: project && `${project.id}/${state.draftId}`, connected, loading,
         empty: connected && !loading && !busy && !agentCompacting && !conversationHasContent(view) && !view?.error,
-        emptyText: project ? undefined : error ?? "Run PiDeck with a local project directory to open it.",
+        emptyText: project ? undefined : error ?? "Open a local project to get started.",
         connectionError: conversation.error ?? undefined, onEarlier: actions.loadEarlier, onReconnect: actions.reconnect,
         scrollToLatest: state.scrollToLatest, collapseTools: true, toolDisclosure: state.toolDisclosure,
         onToolExpand: actions.setToolExpanded, onCancelTool: canCancelTool ? actions.cancelTool : undefined,
@@ -179,11 +202,11 @@ export function Workspace({ state, actions }: { state: State; actions: Actions }
       }}
       composer={project && {
         value: queueEdit?.text ?? draft.text, queueing, editing: Boolean(queueEdit), opening: Boolean(queueEdit && !queueEditReady),
-        readOnly: inputReadOnly, focusRequest: state.focusComposer,
+        readOnly: inputReadOnly, focusRequest: state.panel || navigationMode === "overlay" ? undefined : state.focusComposer,
         onChange: actions.setDraft, onSubmit: actions.send, canSubmit: !loading && (queueEdit ? canSaveQueue : canSend),
         onCancelEdit: queueEdit && queueEditReady ? actions.cancelQueueEdit : undefined,
         run, onRunControl: run.controlIsContinue ? actions.continue : actions.stop,
-        status: error ?? view?.error, hint: "Enter send · Ctrl+J newline · Tab focus",
+        status: error ?? view?.error, hint: [model?.name, "Enter send · Ctrl+J newline · Tab focus"].filter(Boolean).join(" · "),
         queued: count > 0 ? <Button label={`Queued messages (${count})`} onPress={() => void actions.openPanel("queued")} /> : undefined,
         modelControls: canChooseModel ? <Button label="Model" onPress={() => void actions.openPanel("models")} /> : undefined,
         notice: queueEdit && !queueEditReady && Boolean(draft.error)
@@ -194,5 +217,7 @@ export function Workspace({ state, actions }: { state: State; actions: Actions }
             onManage: () => void actions.openPanel("attachments") }) ?? undefined,
       }}
     />
-  </Column>} />;
+  </Column>;
+  return <WorkspaceView header={header} navigation={navigationMode === "docked" ? navigation : undefined}
+    conversation={changesMode === "overlay" ? changes : chat} tools={changesMode === "docked" ? changes : undefined} overlay={overlay} />;
 }

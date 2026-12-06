@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
 import { join } from "node:path";
 import type { ChatGap, DraftImage, Pideck, QueueUpdate, Thinking } from "../shared/api";
 import { sessionTitle } from "../shared/session-title";
@@ -15,6 +16,7 @@ import type { Drafts } from "../ui/draft";
 import { createDraftWriter, loadStoredDrafts } from "../ui/draft-store";
 import { appendDraftImages, discardDraftImages, removeDraftImage, restoreDraftImages } from "../ui/draft-attachments";
 import { createWorkspace, workspaceDefaults } from "../ui/workspace";
+import { navigationPlacement, toggleWorkspaceNavigation, toggleWorkspaceTools, workspacePlacement, workspaceSidebarSize, workspaceToolsSize } from "../ui/WorkspaceView";
 import type { ReviewSelection } from "../ui/Message";
 import { createReview, type ReviewController } from "../ui/review";
 import { loadPickerModels } from "../ui/ModelPickerView";
@@ -28,8 +30,8 @@ const idleControl = { stopping: false, continuing: false };
 const noToolDisclosure: ReadonlyMap<string, boolean> = new Map();
 
 type Options = { dataDir: string; projectId?: string; sessionId?: string; modelKey?: string };
-type ControllerApi = Pideck & Partial<Pick<TerminalWorkspace, "planProjectRemoval" | "removeProject">>;
-type PanelKind = "search" | "session" | "details" | "rename" | "remove" | "project-remove" | "models" | "queued" | "changes" | "attachments";
+type ControllerApi = Pideck & Partial<Pick<TerminalWorkspace, "addProject" | "planProjectRemoval" | "removeProject">>;
+type PanelKind = "search" | "session" | "details" | "rename" | "remove" | "project-add" | "project-remove" | "models" | "queued" | "attachments";
 type Panel = {
   kind: PanelKind; input: string; focusRequest: number; pending?: boolean; error?: string;
   details?: { controller: SessionDetailsController; unsubscribe: () => void };
@@ -37,6 +39,7 @@ type Panel = {
 };
 type Changes = {
   review: ReviewController; unsubscribe: () => void; projectId: string;
+  focusRequest: number; toolDraft?: string;
   fileInput?: { value: string; focusRequest: number };
   file?: { href: string; path: string; text: string; line?: number };
   requestId?: string; error?: string;
@@ -97,7 +100,12 @@ export function createTerminalController(api: ControllerApi, options: Options) {
   let timer: ReturnType<typeof setTimeout> | undefined;
   let writing = false;
   let composerTarget: string | undefined;
-  let focusComposer = 0;
+  let focusRequest = 0;
+  let composerFocus = 0;
+  let navigationFocus: number | undefined;
+  let changesFocus: number | undefined;
+  let viewportColumns = 112;
+  let drawerRequested = false;
   let scrollRequest = 0;
   let panel: Panel | undefined;
   let changes: Changes | undefined;
@@ -110,8 +118,39 @@ export function createTerminalController(api: ControllerApi, options: Options) {
   }
 
   function requestComposerFocus() {
-    focusComposer++;
+    composerFocus = ++focusRequest;
     notify();
+  }
+
+  function navigationIntent() {
+    return { wide: viewportColumns >= 84, preferred: workspace.getState().preferences.navigation, requested: drawerRequested };
+  }
+
+  function changesPlacement() {
+    const sidebarColumns = navigationPlacement(navigationIntent()) === "docked" ? workspaceSidebarSize : 0;
+    return workspacePlacement(Boolean(changes), viewportColumns - sidebarColumns - workspaceToolsSize >= 60);
+  }
+
+  function toggleNavigation() {
+    const intent = navigationIntent();
+    const next = toggleWorkspaceNavigation(intent);
+    drawerRequested = next.requested;
+    if (next.preferred !== intent.preferred) {
+      workspace.actions.setPreferences(current => ({ ...current, navigation: next.preferred }));
+    } else if (intent.requested && !drawerRequested) closeDrawerFocus();
+    else notify();
+  }
+
+  function closeDrawerFocus() {
+    navigationFocus = ++focusRequest;
+    notify();
+  }
+
+  function closeNavigation() {
+    if (!drawerRequested) return false;
+    drawerRequested = false;
+    closeDrawerFocus();
+    return true;
   }
 
   function acceptedSend(projectId: string, draftId: string) {
@@ -170,12 +209,14 @@ export function createTerminalController(api: ControllerApi, options: Options) {
       || Boolean(session && !conversation.connected && !conversation.error);
     return {
       ...state, api, conversation, selection, scope, composer: waitingForModel ? { ...composer, canSend: false } : composer,
-      focusComposer: project && !pendingSessions ? focusComposer : undefined,
+      focusComposer: project && !pendingSessions ? composerFocus : undefined,
+      navigationFocus, changesFocus,
+      navigationMode: project ? navigationPlacement(navigationIntent()) : "hidden" as const,
+      changesMode: changesPlacement(),
       scrollToLatest: scope?.scrollToLatest,
       toolDisclosure: scope?.toolDisclosure ?? noToolDisclosure,
       canRemoveProject: Boolean(project && api.planProjectRemoval && api.removeProject),
-      panel, notice, expanded, review: changes?.review, reviewState: changes?.review.getState(),
-      reviewFile: changes?.file, reviewFileInput: changes?.fileInput, reviewFileError: changes?.error, openingReviewFile: Boolean(changes?.requestId),
+      panel, notice, expanded, changes, reviewState: changes?.review.getState(),
       error: scope?.error ?? scope?.queueUpdate?.error ?? draft.error ?? (waitingForModel ? "Wait for the current run to finish before sending with the requested model." : undefined)
         ?? (project && state.sessionErrors[project.id]) ?? state.projectsError ?? state.modelsError,
       loading,
@@ -198,8 +239,14 @@ export function createTerminalController(api: ControllerApi, options: Options) {
     const changedTarget = target !== composerTarget;
     if (changedTarget) {
       composerTarget = target;
-      focusComposer++;
+      composerFocus = ++focusRequest;
       clearPanel();
+      if (changes && changes.projectId !== project?.id) clearChanges();
+      if (changes?.toolDraft && changes.toolDraft !== draftId) {
+        changes.toolDraft = undefined;
+        closeReviewFile();
+        changes.review.setSelection({});
+      }
     }
     const key = session && `${session.projectId}/${session.id}`;
     if (key !== watchKey) {
@@ -317,7 +364,6 @@ export function createTerminalController(api: ControllerApi, options: Options) {
   }
 
   function clearPanel() {
-    closeChanges();
     panel?.details?.unsubscribe();
     panel?.details?.controller.close();
     panel = undefined;
@@ -330,8 +376,14 @@ export function createTerminalController(api: ControllerApi, options: Options) {
     return true;
   }
 
+  function revealConversation() {
+    drawerRequested = false;
+    clearPanel();
+    if (changesPlacement() === "overlay") clearChanges();
+  }
+
   function selectSessionFrom(projectId: string, id: string) {
-    closePanel();
+    revealConversation();
     expanded.set(projectId, true);
     const { session, project } = workspace.getState();
     if (session?.id === id && project?.id === projectId) requestComposerFocus();
@@ -343,10 +395,12 @@ export function createTerminalController(api: ControllerApi, options: Options) {
     const state = getState();
     if (kind === "rename" && !state.session) return;
     if (kind === "details" && !state.selection) return;
+    if (kind === "project-add" && !api.addProject) return;
     if (kind === "project-remove" && !state.canRemoveProject) return;
     if (kind === "models" && !state.composer.canChooseModel) return;
+    drawerRequested = false;
     clearPanel();
-    panel = { kind, input: kind === "rename" && state.session ? state.session.title : "", focusRequest: ++focusComposer };
+    panel = { kind, input: kind === "rename" && state.session ? state.session.title : "", focusRequest: ++focusRequest };
     const details = kind === "details" && state.selection ? createSessionDetails(api, state.selection) : undefined;
     if (details) panel.details = { controller: details, unsubscribe: details.subscribe(notify) };
     notice = undefined;
@@ -354,8 +408,34 @@ export function createTerminalController(api: ControllerApi, options: Options) {
     if (details) return details.open();
     if (kind === "search") void workspace.actions.refreshSessions(state.projects?.map(project => project.id));
     if (kind === "project-remove" && state.project) return planProjectRemoval(panel, state.project.id);
-    if (kind === "changes") return openChanges();
     if (kind === "models" && state.savedConnectionsPending) return loadModels();
+  }
+
+  function toggleChanges() {
+    if (toggleWorkspaceTools(Boolean(changes), () => { drawerRequested = false; })) openChanges();
+    else closeChanges();
+  }
+
+  async function submitProject() {
+    const active = panel;
+    if (active?.kind !== "project-add" || active.pending || !active.input.trim() || !api.addProject) return;
+    const { input } = active;
+    const directory = input === "~" || input.startsWith("~/") ? join(homedir(), input.slice(2)) : input;
+    active.pending = true;
+    active.error = undefined;
+    notify();
+    try {
+      const project = await api.addProject(directory);
+      if (disposed) return;
+      const shouldOpen = panel === active;
+      workspace.actions.recordProject(project);
+      if (shouldOpen) await actions.selectProject(project.id);
+    } catch (error) {
+      active.error = readableError(error);
+    } finally {
+      active.pending = false;
+      if (panel === active) notify();
+    }
   }
 
   async function planProjectRemoval(active: Panel, projectId: string) {
@@ -406,16 +486,25 @@ export function createTerminalController(api: ControllerApi, options: Options) {
     return loadPickerModels(current, workspace.actions.loadSavedModels, () => { if (panel === current) notify(); });
   }
 
-  function closeChanges() {
+  function clearChanges() {
     cancelReviewFile();
     changes?.unsubscribe();
     changes?.review.close();
     changes = undefined;
   }
 
+  function closeChanges() {
+    if (!changes) return false;
+    clearChanges();
+    changesFocus = ++focusRequest;
+    notify();
+    return true;
+  }
+
   function openChanges(selection?: ReviewSelection) {
-    const { project, preferences } = workspace.getState();
+    const { project, preferences, draftId } = workspace.getState();
     if (!project) return;
+    clearChanges();
     const review = createReview(api, project, {
       selection, rememberedPath: preferences.reviewPaths[project.id],
       rememberPath(path) {
@@ -428,7 +517,8 @@ export function createTerminalController(api: ControllerApi, options: Options) {
         });
       },
     });
-    changes = { projectId: project.id, review, unsubscribe: review.subscribe(notify) };
+    changes = { projectId: project.id, review, unsubscribe: review.subscribe(notify), focusRequest: ++focusRequest,
+      toolDraft: selection ? draftId : undefined };
     review.open();
   }
 
@@ -441,7 +531,7 @@ export function createTerminalController(api: ControllerApi, options: Options) {
 
   function showReviewFileInput() {
     if (!changes) return;
-    changes.fileInput = { value: "", focusRequest: ++focusComposer };
+    changes.fileInput = { value: "", focusRequest: ++focusRequest };
     changes.error = undefined;
     notify();
   }
@@ -483,8 +573,6 @@ export function createTerminalController(api: ControllerApi, options: Options) {
   }
 
   function reviewTool(review: ReviewSelection) {
-    clearPanel();
-    panel = { kind: "changes", input: "", focusRequest: ++focusComposer };
     openChanges(review);
   }
 
@@ -548,8 +636,14 @@ export function createTerminalController(api: ControllerApi, options: Options) {
   }
 
   const actions = {
+    setViewport(columns: number) {
+      viewportColumns = columns;
+      if (navigationIntent().wide) drawerRequested = false;
+    },
+    toggleNavigation, closeNavigation, toggleChanges, closeChanges,
+    closeChangesOnEscape() { return !drawerRequested && !panel && closeChanges(); },
     async selectProject(id: string) {
-      closePanel();
+      revealConversation();
       expanded.set(id, true);
       if (workspace.getState().project?.id === id) requestComposerFocus();
       workspace.actions.selectProject(id);
@@ -571,12 +665,12 @@ export function createTerminalController(api: ControllerApi, options: Options) {
     newSession(id = workspace.getState().project?.id) {
       const { project, session, sessionLists } = workspace.getState();
       if (!id || !sessionLists[id]) return;
-      closePanel();
+      revealConversation();
       expanded.set(id, true);
       if (project?.id === id && !session) requestComposerFocus();
       workspace.actions.openDraft(id);
     },
-    openPanel, closePanel, submitSessionPanel, submitProjectRemoval, reviewTool,
+    openPanel, closePanel, submitProject, submitSessionPanel, submitProjectRemoval, reviewTool,
     showReviewFileInput, closeReviewFile, openReviewFile,
     setReviewFileInput(value: string) {
       if (!changes?.fileInput) return;
@@ -593,7 +687,8 @@ export function createTerminalController(api: ControllerApi, options: Options) {
     },
     setPanelInput(value: string) {
       if (!panel || panel.pending) return;
-      panel.input = value.slice(0, panel.kind === "attachments" ? 4096 : 200);
+      const isPath = panel.kind === "attachments" || panel.kind === "project-add";
+      panel.input = value.slice(0, isPath ? 4096 : 200);
       notify();
     },
     async attachImage() {
@@ -785,6 +880,7 @@ export function createTerminalController(api: ControllerApi, options: Options) {
       disposed = true;
       watch?.dispose();
       clearPanel();
+      clearChanges();
       listeners.clear();
       try { await draftWriter.drain(); }
       finally {

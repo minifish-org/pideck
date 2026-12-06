@@ -36,15 +36,15 @@ type Props = {
   onSearch: () => void;
   canOpenProject?: boolean;
   onOpenProject?: () => void;
+  openProjectLabel?: string;
   onRetryProjects?: () => void;
   onRetrySessions?: (projectId: string) => void;
-  newSessionInToolbar?: boolean;
 };
 
 export function WorkspaceNavigation({
   projects, sessionLists, projectId, sessionId, drafts, activity, projectsError, sessionErrors,
   isExpanded, onSelectProject, onSelectSession, onToggleProject, canCreateSession, onNewSession,
-  canSearch, onSearch, canOpenProject, onOpenProject, onRetryProjects, onRetrySessions, newSessionInToolbar,
+  canSearch, onSearch, canOpenProject, onOpenProject, openProjectLabel = "Open folder…", onRetryProjects, onRetrySessions,
 }: Props) {
   function newSession(id: string) {
     const draft = drafts?.[id]?.[newSessionDraft];
@@ -55,12 +55,10 @@ export function WorkspaceNavigation({
 
   return <Column grow gap={1}>
     <Column navigation={{ kind: "heading" }}>
-      <Text variant="title">PiDeck</Text>
-      <Text variant="hint">Projects &amp; sessions</Text>
+      <Text variant="title">Projects</Text>
       <Button label="Search sessions" navigation={{ kind: "search" }} disabled={canSearch === false} onPress={onSearch} />
-      {onOpenProject && <Button label="Open folder…" navigation={{ kind: "open" }} disabled={canOpenProject === false}
+      {onOpenProject && <Button label={openProjectLabel} navigation={{ kind: "open" }} disabled={canOpenProject === false}
         onPress={onOpenProject} />}
-      {newSessionInToolbar && projectId ? newSession(projectId) : null}
     </Column>
     <ScrollArea label="Workspace navigation" grow>
       <Column>
@@ -81,7 +79,7 @@ export function WorkspaceNavigation({
                 onPress={() => onToggleProject(id, !expanded)} />}
               <Button label={name} navigation={{ kind: "project" }} variant="session" selected={active && (!expanded || !sessionId)}
                 onPress={() => onSelectProject(id)} />
-              {!newSessionInToolbar && newSession(id)}
+              {newSession(id)}
             </Row>
             {expanded && <Column navigation={{ kind: "sessions" }}>
               {rows.map(({ session, depth, parentId, hasChildren }) => {

@@ -1,6 +1,6 @@
 /** @jsxImportSource . */
 import type { ReviewFile } from "../shared/api";
-import { Button, Column, Row, Text, Textarea } from "./jsx-runtime";
+import { Button, Column, Input, Row, Text } from "./jsx-runtime";
 import type { ReviewController, ReviewState } from "./review";
 
 export type ReviewRegion = "title" | "issue" | "files" | "selection" | "document";
@@ -60,7 +60,7 @@ export function ReviewView({ state, review, previewPath, filePreview, onClose, c
       <Button label="Open project file…" onPress={filePreview.onOpen} />
       {(previewPath || filePreview.input) && <Button label="Back to changes" onPress={filePreview.onClose} />}
     </Row>}
-    {filePreview?.input && <Textarea key="project-file" label="Project file path" placeholder="Path or path#L1"
+    {filePreview?.input && <Input key="project-file" label="Project file path" placeholder="Path or path#L1"
       value={filePreview.input.value} focusRequest={filePreview.input.focusRequest} readOnly={filePreview.loading}
       onChange={filePreview.onChange} onSubmit={filePreview.onSubmit} />}
     {filePreview?.loading && <Text variant="status">Reading project file…</Text>}
@@ -72,7 +72,7 @@ export function ReviewView({ state, review, previewPath, filePreview, onClose, c
             <Text variant="status" review="error">{issue}</Text>
             <Button label="Retry" review={{ action: "retry" }} onPress={tryAgain} />
           </Row>}
-          {view.show && (files.length > 7 || Boolean(filter)) && <Textarea key="filter" label="Filter changed files" value={filter}
+          {view.show && (files.length > 7 || Boolean(filter)) && <Input key="filter" label="Filter changed files" value={filter}
             placeholder="Filter changed files…" onChange={review.setFilter} onSubmit={() => { if (view.active) select(view.active.path); }} />}
           {view.show && <Column key="files" review="files">
             {view.visible.map(file => <Button key={file.path} label={`${file.status.trim()} ${file.path}`}

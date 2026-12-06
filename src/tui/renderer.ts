@@ -1,10 +1,13 @@
 import {
+  center,
   createCells,
   createImage,
   createMarkdown,
   definePrimitive,
+  Dialog,
   drawImage,
   drawLines,
+  Input,
   inset,
   matchesShortcut,
   split,
@@ -14,17 +17,20 @@ import {
   widthOf,
   wrap,
 } from "tui";
-import type { Frame, Image, PrimitiveContext, Rect, StyleInput } from "tui";
+import type { ChangeDetails, Frame, Image, PrimitiveContext, Rect, StyleInput } from "tui";
 import type { ChatImage } from "../shared/api";
 import { externalMessageUrl } from "../shared/message-links";
 import { formatRunDuration } from "../ui/chat";
+import { Column } from "../ui/jsx-runtime";
 import type { ButtonProps, ImageProps, LayoutProps, UiNode } from "../ui/jsx-runtime";
 import { decodeImage, localMarkdownImages, supportsImage } from "./images";
 import { createTerminalScroll } from "./scroll";
 
 type Preview = { kind: "loading" } | { kind: "ready"; image: Image } | { kind: "error" };
 type TextProps = Extract<UiNode, { kind: "text" }>["props"];
+type DialogNode = Extract<UiNode, { kind: "dialog" }>;
 const textValue = (props: TextProps) => props.clock ? formatRunDuration(props.clock) : props.children;
+const flowChildren = (children: UiNode[]) => children.filter((child) => child.kind !== "dialog");
 
 const Button = definePrimitive({
   name: "button",
@@ -45,7 +51,9 @@ const Button = definePrimitive({
   }),
 });
 
-function buttonLabel(props: ButtonProps) {
+function buttonLabel(props: ButtonProps, screenColumns: number) {
+  if (screenColumns < 50 && props.compactLabel) return props.compactLabel;
+  if (props.navigation?.kind === "new-session") return props.navigation.unsent ? "Draft" : "+";
   if (props.chatAction === "save-edit") return "Save";
   if (props.chatAction === "cancel-edit") return "Cancel";
   if (props.queue?.kind === "edit") return "Edit";
@@ -61,7 +69,7 @@ function drawButton(frame: Frame, rect: Rect, props: ButtonProps, focused = fals
     : props.variant === "session"
     ? `${" ".repeat(session ? Math.min(session.depth + 1, 5) : 0)}${props.selected ? "▸" : "›"} ${props.label}${session && session.status ? " ·" : ""}`
     : props.variant === "disclosure" ? `[${props.selected ? "−" : "+"}] ${props.label}`
-    : `[ ${truncate(buttonLabel(props), Math.max(0, rect.columns - 4))} ]`;
+    : `[ ${truncate(buttonLabel(props, frame.cells.columns), Math.max(0, rect.columns - 4))} ]`;
   const style = props.disabled ? frame.theme.muted : focused ? frame.theme.highlight
     : props.selected || props.variant === "primary" || props.variant === "disclosure" ? frame.theme.primary : {};
   const y = rect.y + Math.floor((rect.rows - 1) / 2);
@@ -81,6 +89,7 @@ function visible(rect: Rect, clip: Rect): Rect {
 function inner(rect: Rect, variant?: LayoutProps["variant"]): Rect {
   if (variant === "shell") return inset(rect, [rect.rows < 18 ? 0 : 1, rect.columns < 50 ? 1 : 2]);
   if (variant === "sidebar") return { ...rect, columns: Math.max(0, rect.columns - 2) };
+  if (variant === "tools") return { ...rect, x: rect.x + 2, columns: Math.max(0, rect.columns - 2) };
   if (variant === "main" && rect.columns > 42) return { ...rect, x: rect.x + 1, columns: rect.columns - 1 };
   if (variant === "composer") return { ...rect, y: rect.y + 1, rows: Math.max(0, rect.rows - 1) };
   if (variant === "user-message" || variant === "message" || variant === "tool") {
@@ -95,29 +104,33 @@ function imageSize(image: Image, columns: number) {
   return { columns: width, rows: Math.max(1, Math.min(16, rows)) };
 }
 
-function sizeInColumns(node: UiNode, available: number): number {
+function sizeInColumns(node: UiNode, available: number, screenColumns: number): number {
   switch (node.kind) {
     case "row": {
-      const { size, gap = 0, children } = node.props;
-      return size ?? children.reduce((total, child) => total + sizeInColumns(child, available), 0)
+      const { size, gap = 0 } = node.props;
+      const children = flowChildren(node.props.children);
+      return size ?? children.reduce((total, child) => total + sizeInColumns(child, available, screenColumns), 0)
         + gap * Math.max(0, children.length - 1);
     }
     case "column":
       if (node.props.variant === "sidebar" && node.props.size !== undefined) {
         return Math.min(node.props.size, Math.floor(available / 3));
       }
-      return node.props.size ?? Math.max(1, ...node.props.children.map((child) => sizeInColumns(child, available)));
+      return node.props.size ?? Math.max(1, ...node.props.children.map((child) => sizeInColumns(child, available, screenColumns)));
     case "button":
       if (node.props.navigation?.kind === "toggle") return 3;
-      return widthOf(buttonLabel(node.props)) + (node.props.variant === "session" ? 2 : 4);
+      return widthOf(buttonLabel(node.props, screenColumns)) + (node.props.variant === "session" ? 2 : 4);
     case "text":
       return widthOf(textValue(node.props));
+    case "dialog":
+      return 0;
     default:
       return 1;
   }
 }
 
 function isFlexible(node: UiNode) {
+  if (node.kind === "button") return node.props.navigation?.kind === "project";
   return (node.kind === "row" || node.kind === "column" || node.kind === "scrollarea") && node.props.grow;
 }
 
@@ -144,14 +157,14 @@ function drawClippedImage(frame: Frame, rect: Rect, clip: Rect, image: Image) {
   }
 }
 
-export function createTerminalView(read: () => UiNode): (frame: Frame) => void {
+export function createTerminalView(read: (columns: number) => UiNode): (frame: Frame) => void {
   const scroll = createTerminalScroll();
   const resources = new WeakMap<Frame["styles"], {
     markdown: ReturnType<typeof createMarkdown>;
     previews: WeakMap<ChatImage, Preview>;
     markdownImages: Map<string, ReturnType<typeof localMarkdownImages>>;
     replySources: Map<string, ChatImage>;
-    focusRequest?: number;
+    focusRequest?: { value: number; target: string };
   }>();
 
   return (frame) => {
@@ -179,9 +192,11 @@ export function createTerminalView(read: () => UiNode): (frame: Frame) => void {
     const { markdown: { lines: layoutMarkdown }, previews, markdownImages, replySources } = renderCache;
     const visibleReplySources = new Map<string, ChatImage>();
     const inputRows = frame.rect.rows < 16 ? 1 : frame.rect.rows < 20 ? 2 : 3;
+    const focusRequests: { request: number; target: Frame["focusables"][number] }[] = [];
+    let dialog: { node: DialogNode; rect: Rect; id: string } | undefined;
 
     function withReplyImages(node: UiNode, id: string): UiNode {
-      if (node.kind === "column" || node.kind === "row" || node.kind === "scrollarea") {
+      if (node.kind === "column" || node.kind === "row" || node.kind === "scrollarea" || node.kind === "dialog") {
         const children = node.props.children.map((child, index) => withReplyImages(child, `${id}/${child.key ?? index}`));
         const copy = { ...node };
         copy.props = { ...node.props, children };
@@ -234,11 +249,23 @@ export function createTerminalView(read: () => UiNode): (frame: Frame) => void {
       }).finally(frame.redraw);
     }
 
-    function applyFocus(request: number | undefined, index: number) {
-      // tui 0.2.1 exposes the registered native part but has no imperative focus setter.
+    function requestFocus(request: number | undefined, index: number) {
       const target = frame.focusables[index];
-      if (request === undefined || request === renderCache.focusRequest || !target) return;
-      renderCache.focusRequest = request;
+      if (request !== undefined && target) focusRequests.push({ request, target });
+    }
+
+    function applyFocus() {
+      let next: (typeof focusRequests)[number] | undefined;
+      for (const candidate of focusRequests) {
+        if (frame.traps.length && !candidate.target.trapped) continue;
+        if (!next || candidate.request >= next.request) next = candidate;
+      }
+      if (!next) return;
+      // tui 0.2.1 exposes the registered native part but has no imperative focus setter.
+      const { request, target } = next;
+      const previous = renderCache.focusRequest;
+      if (previous && (request < previous.value || request === previous.value && target.id === previous.target)) return;
+      renderCache.focusRequest = { value: request, target: target.id };
       if (frame.focused !== target.id) {
         frame.focused = target.id;
         frame.redraw();
@@ -253,7 +280,7 @@ export function createTerminalView(read: () => UiNode): (frame: Frame) => void {
         Button.Root(frame, { ...props, id }, (button) => {
           Button.Action(button, rect, null, { value: id, label: props.label });
         });
-        applyFocus(props.focusRequest, index);
+        requestFocus(props.focusRequest, index);
       }
     }
 
@@ -267,13 +294,15 @@ export function createTerminalView(read: () => UiNode): (frame: Frame) => void {
     function intrinsicHeight(node: UiNode, columns: number): number {
       switch (node.kind) {
         case "row": {
-          const { children, gap, variant } = node.props;
+          const { gap, variant } = node.props;
+          const children = flowChildren(node.props.children);
           const box = inner({ x: 0, y: 0, columns, rows: 1 }, variant);
-          const slots = split(box, "columns", children.map((child) => isFlexible(child) ? -1 : sizeInColumns(child, box.columns)), gap);
+          const slots = split(box, "columns", children.map((child) => isFlexible(child) ? -1 : sizeInColumns(child, box.columns, frame.cells.columns)), gap);
           return Math.max(1, ...children.map((child, index) => intrinsicHeight(child, slots[index].columns)));
         }
         case "column": {
-          const { children, gap = 0, variant } = node.props;
+          const { gap = 0, variant } = node.props;
+          const children = flowChildren(node.props.children);
           const box = inner({ x: 0, y: 0, columns, rows: 1 }, variant);
           return children.reduce((sum, child) => sum + sizeInRows(child, box.columns), 0)
             + gap * Math.max(0, children.length - 1) + (variant === "composer" ? 1 : 0);
@@ -291,6 +320,9 @@ export function createTerminalView(read: () => UiNode): (frame: Frame) => void {
           return inputRows;
         case "scrollarea":
           return 5;
+        case "dialog":
+          return 0;
+        case "input":
         case "button":
           return 1;
       }
@@ -303,7 +335,8 @@ export function createTerminalView(read: () => UiNode): (frame: Frame) => void {
       switch (node.kind) {
         case "row":
         case "column": {
-          const { children, variant } = node.props;
+          const { variant } = node.props;
+          const children = flowChildren(node.props.children);
           const gap = node.props.gap ?? (variant === "main" && frame.rect.rows >= 24 ? 1 : 0);
           const box = inner(rect, variant);
           if (variant === "composer" && shown.y === rect.y) {
@@ -311,7 +344,7 @@ export function createTerminalView(read: () => UiNode): (frame: Frame) => void {
             const rule = label + "─".repeat(Math.max(0, rect.columns - label.length));
             text(frame, rect.x, rect.y, rule, frame.theme.muted, shown);
             text(frame, rect.x + 2, rect.y, "Message", frame.theme.heading, shown);
-          } else if (variant === "sidebar" || variant === "user-message" || variant === "message" || variant === "tool") {
+          } else if (variant === "sidebar" || variant === "tools" || variant === "user-message" || variant === "message" || variant === "tool") {
             const x = variant === "sidebar" ? rect.x + rect.columns - 1 : rect.x;
             const marker = variant === "user-message" ? "▌" : "│";
             const style = variant === "user-message" ? frame.theme.primary : frame.theme.muted;
@@ -322,9 +355,12 @@ export function createTerminalView(read: () => UiNode): (frame: Frame) => void {
           const row = node.kind === "row";
           const childrenRects = split(box, row ? "columns" : "rows", children.map((child) => {
             if (isFlexible(child)) return -1;
-            return row ? sizeInColumns(child, box.columns) : sizeInRows(child, box.columns);
+            return row ? sizeInColumns(child, box.columns, frame.cells.columns) : sizeInRows(child, box.columns);
           }), gap);
           children.forEach((child, index) => render(child, childrenRects[index], shown, `${id}/${child.key ?? index}`));
+          for (const child of node.props.children) {
+            if (child.kind === "dialog") render(child, box, shown, `${id}/${child.key ?? "dialog"}`);
+          }
           break;
         }
         case "text": {
@@ -386,31 +422,69 @@ export function createTerminalView(read: () => UiNode): (frame: Frame) => void {
         case "button":
           renderButton(node.props, shown, id);
           break;
-        case "textarea": {
+        case "dialog":
+          dialog = { node, rect: shown, id };
+          break;
+        case "textarea":
+        case "input": {
           const { label, value, maxLength, placeholder, onChange, onSubmit, readOnly, focusRequest } = node.props;
           const field = shown.columns > 2 ? { ...shown, x: shown.x + 2, columns: shown.columns - 2 } : shown;
           const fieldIndex = frame.focusables.length;
-          Textarea.Root(frame, {
+          const props = {
             id, label, value, placeholder,
-            onValueChange: (next, change) => {
+            onValueChange: (next: string, change: ChangeDetails) => {
               if (readOnly || maxLength !== undefined && next.length > maxLength) change.cancel();
               else onChange(next);
             },
             onSubmit: () => { if (!readOnly) onSubmit(); },
-          }, (area) => {
-            if (shown.columns > 2) {
-              text(frame, shown.x, shown.y, "›", area.focusWithin ? frame.theme.primary : frame.theme.muted, shown);
-            }
-            Textarea.Field(area, field);
-          });
-          applyFocus(focusRequest, fieldIndex);
+          };
+          if (node.kind === "input") {
+            Input.Root(frame, props, (input) => Input.Field(input, shown));
+          } else {
+            Textarea.Root(frame, props, (area) => {
+              if (shown.columns > 2) {
+                text(frame, shown.x, shown.y, "›", area.focusWithin ? frame.theme.primary : frame.theme.muted, shown);
+              }
+              Textarea.Field(area, field);
+            });
+          }
+          requestFocus(focusRequest, fieldIndex);
           break;
         }
       }
     }
 
-    render(withReplyImages(read(), "app"), frame.rect, frame.rect, "app");
-    scroll.capture(frame);
+    function renderDialog({ node, rect, id }: NonNullable<typeof dialog>) {
+      if (rect.columns < 3 || rect.rows < 3) {
+        scroll.capture(frame);
+        return;
+      }
+      const { children, title, placement = "center", onClose } = node.props;
+      const body = Column({ children });
+      let box = rect;
+      if (placement === "center") {
+        const columns = Math.max(3, Math.min(64, rect.columns - 2));
+        const rows = Math.max(intrinsicHeight(body, columns - 2) + 2,
+          children.some(isFlexible) ? Math.floor(rect.rows * 0.8) : 0);
+        box = center(rect, columns, rows);
+      } else {
+        box = { ...rect, columns: Math.min(30, rect.columns) };
+      }
+
+      frame.cursor = null;
+      Dialog.Root(frame, {
+        id, title, open: true,
+        onOpenChange: (open, change) => { if (!open && onClose() === false) change.cancel(); },
+      }, (root) => Dialog.Content(root, box, (content) => {
+        render(body, content.rect, content.rect, id);
+        scroll.capture(frame);
+      }));
+    }
+
+    render(withReplyImages(read(frame.rect.columns), "app"), frame.rect, frame.rect, "app");
+    if (dialog) renderDialog(dialog);
+    else scroll.capture(frame);
+    applyFocus();
     cache.replySources = visibleReplySources;
   };
 }
