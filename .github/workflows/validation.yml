@@ -117,7 +117,7 @@ jobs:
           cache: npm
       - run: npm ci --engine-strict
       - name: Package an isolated ad-hoc application
-        run: npm run package -- --mac dir --publish never -c.mac.identity=- -c.directories.output=release/native-ci
+        run: npm run package -- --mac dir --publish never -c.mac.sign.identity=- -c.directories.output=release/native-ci
       - name: Locate the packaged executable
         shell: bash
         run: |

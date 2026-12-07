@@ -6,8 +6,10 @@ import { join } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
+import { applyPatch, parsePatch } from "diff";
 import { x as extractTar } from "tar";
 import { prepareInstalledLicenses } from "./licenses.mjs";
+import { patchNodeGyp } from "./prepare-build-toolchain.mjs";
 
 export const npmVersion = "12.2.3";
 // https://registry.npmjs.org/npm/12.2.3 dist.integrity. Verify before extraction.
@@ -56,6 +58,33 @@ function ci(bootstrap, directory, cache, platform, arch) {
   });
 }
 
+const sha256 = contents => createHash("sha256").update(contents).digest("hex");
+
+export async function applyNpmTarMigration(runtime, metadata) {
+  const [patch, manifest] = await Promise.all([
+    readFile(join(metadata, "tar-v8.patch")),
+    readFile(join(metadata, "tar-v8.json"), "utf8").then(JSON.parse),
+  ]);
+  if (sha256(patch) !== manifest.sha256) throw new Error("Bundled npm tar migration patch checksum does not match.");
+  const entries = Object.entries(manifest.files);
+  const changes = parsePatch(patch.toString("utf8"));
+  if (changes.length !== entries.length) throw new Error("Bundled npm tar migration file list does not match.");
+  const patched = await Promise.all(entries.map(async ([name, { before, after }], index) => {
+    const change = changes[index];
+    if (!/^(?:lib|node_modules\/(?:libnpmdiff|pacote)\/lib)\/(?:[a-z-]+\/)*[a-z-]+\.js$/.test(name)
+      || change.oldFileName !== `a/${name}` || change.newFileName !== `b/${name}`) {
+      throw new Error("Unexpected path in bundled npm tar migration.");
+    }
+    const file = join(runtime, name);
+    const contents = await readFile(file);
+    if (sha256(contents) !== before) throw new Error(`Unexpected npm source before tar migration: ${name}`);
+    const result = applyPatch(contents.toString("utf8"), change, { autoConvertLineEndings: false });
+    if (result === false || sha256(result) !== after) throw new Error(`Unexpected npm source after tar migration: ${name}`);
+    return [file, result];
+  }));
+  await Promise.all(patched.map(([file, contents]) => writeFile(file, contents)));
+}
+
 export async function prepareNpmRuntime(nodeDirectory, cacheDirectory, projectDirectory = projectRoot,
   platform = process.platform, arch = process.arch) {
   await mkdir(cacheDirectory, { recursive: true });
@@ -76,6 +105,8 @@ export async function prepareNpmRuntime(nodeDirectory, cacheDirectory, projectDi
     await Promise.all(["package.json", "package-lock.json"].map(name => cp(join(metadata, name), join(runtime, name))));
     await Promise.all(["user.npmrc", "global.npmrc"].map(name => writeFile(join(bootstrap, name), "")));
     await ci(bootstrap, runtime, cacheDirectory, platform, arch);
+    await applyNpmTarMigration(runtime, metadata);
+    patchNodeGyp(join(runtime, "node_modules", "node-gyp", "lib", "install.js"));
     await cp(join(metadata, "README.md"), join(runtime, "PIDECK-DISTRIBUTION.txt"));
     await prepareInstalledLicenses(runtime, projectDirectory);
     const destination = platform === "win32" ? join(nodeDirectory, "node_modules", "npm") : join(nodeDirectory, "lib", "node_modules", "npm");

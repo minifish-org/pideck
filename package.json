@@ -10,7 +10,7 @@
     "node": "24.22.3"
   },
   "scripts": {
-    "postinstall": "electron-builder install-app-deps",
+    "postinstall": "node scripts/prepare-build-toolchain.mjs && electron-builder install-app-deps",
     "dev": "npm run prepare:automation && npm run build && electron .",
     "prepare:automation": "node scripts/package-assets.mjs",
     "build": "node scripts/build.mjs && vite build",
@@ -42,6 +42,7 @@
     "tui": "0.2.1"
   },
   "devDependencies": {
+    "@electron/asar": "4.3.4",
     "@pierre/diffs": "1.6.4",
     "@playwright/cli": "0.1.24",
     "@primer/primitives": "11.10.0",
@@ -55,7 +56,7 @@
     "@xterm/addon-fit": "0.11.0",
     "@xterm/xterm": "6.0.0",
     "electron": "45.5.0",
-    "electron-builder": "26.18.0",
+    "electron-builder": "27.0.0-alpha.17",
     "esbuild": "^0.28.2",
     "github-slugger": "2.0.0",
     "lucide-react": "1.75.0",
@@ -66,13 +67,12 @@
     "react-markdown": "^10.1.0",
     "remark-gfm": "^4.0.1",
     "remend": "1.5.0",
-    "tar": "7.5.23",
+    "semver": "7.8.6",
+    "tar": "8.1.4",
     "tsx": "4.23.15",
     "typescript": "7.0.2",
     "unist-util-visit": "5.2.0",
-    "vite": "8.3.8",
-    "@electron/asar": "4.3.4",
-    "semver": "7.8.6"
+    "vite": "8.3.8"
   },
   "build": {
     "appId": "works.pideck.desktop",
@@ -82,24 +82,6 @@
     },
     "beforePack": "scripts/package-assets.mjs",
     "afterPack": "scripts/publish-assets.mjs",
-    "files": [
-      "dist/**/*",
-      "!dist/tui/**/*",
-      "!dist/**/provider-credentials*",
-      "!dist/**/provider-keys.json",
-      "package.json",
-      "LICENSE"
-    ],
-    "extraResources": [
-      {
-        "from": "node_modules/@primer/primitives/LICENSE",
-        "to": "licenses/primer-primitives.txt"
-      }
-    ],
-    "asarUnpack": [
-      "**/node_modules/node-pty/**/*",
-      "dist/automation/cli.cjs"
-    ],
     "mac": {
       "icon": "build/pideck.icns",
       "category": "public.app-category.developer-tools",
@@ -131,9 +113,37 @@
       "target": "AppImage",
       "category": "Development"
     },
-    "publish": null
+    "publish": null,
+    "fileOptions": {
+      "files": [
+        "dist/**/*",
+        "!dist/tui/**/*",
+        "!dist/**/provider-credentials*",
+        "!dist/**/provider-keys.json",
+        "package.json",
+        "LICENSE"
+      ],
+      "extraResources": [
+        {
+          "from": "node_modules/@primer/primitives/LICENSE",
+          "to": "licenses/primer-primitives.txt"
+        }
+      ]
+    },
+    "asar": {
+      "unpack": [
+        "**/node_modules/node-pty/**/*",
+        "dist/automation/cli.cjs"
+      ]
+    }
   },
   "overrides": {
-    "minimatch@>=7.0.0 <11.0.9": "11.0.9"
+    "minimatch@>=7.0.0 <11.0.10": "11.0.10",
+    "@electron/rebuild": {
+      "node-gyp": {
+        ".": "12.4.0",
+        "tar": "$tar"
+      }
+    }
   }
 }

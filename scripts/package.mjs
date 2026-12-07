@@ -31,8 +31,7 @@ export async function preparePackageArgs(args, { platform, env, config = {}, fin
     // not a usable macOS identity. A failed lookup rejects rather than downgrades.
     const identity = await findIdentity("Developer ID Application") ?? await findIdentity("Mac Developer");
     // These are the builder's default non-MAS application certificate choices.
-    // 26.18 otherwise skips signing when neither is available.
-    if (!identity) result.push("-c.mac.identity=-");
+    if (!identity) result.push("-c.mac.sign.identity=-");
   }
   return result;
 }
@@ -43,7 +42,7 @@ async function main() {
     env: process.env,
     config: JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).build,
     findIdentity: async type => {
-      const { findIdentity } = await import("app-builder-lib/out/codeSign/macCodeSign.js");
+      const { findIdentity } = await import("app-builder-lib/internal");
       return findIdentity(type);
     },
   });

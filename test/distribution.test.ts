@@ -34,10 +34,10 @@ test('distribution checks distinguish saved secrets and browser state from crede
 });
 
 test('electron-builder excludes provider credential files placed under dist', async () => {
-  const { FileMatcher } = await import('app-builder-lib/out/fileMatcher.js');
+  const { FileMatcher } = await import('app-builder-lib/internal');
   const { build } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
   const directory = await mkdtemp(join(tmpdir(), 'pideck-package-filter-'));
-  const filter = new FileMatcher(directory, join(directory, 'out'), value => value, build.files).createFilter();
+  const filter = new FileMatcher(directory, join(directory, 'out'), value => value, build.fileOptions.files).createFilter();
   try {
     for (const [path, included] of [
       ['dist/main/index.js', true],
