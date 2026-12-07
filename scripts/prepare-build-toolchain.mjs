@@ -1,8 +1,5 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
-import { createRequire } from 'node:module';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath } from 'node:url';
 
 // Remove with the override once upstream node-gyp has landed its Tar 8 migration.
 // https://github.com/nodejs/node-gyp/pull/3396
@@ -37,13 +34,4 @@ export function patchNodeGyp(sourcePath) {
   );
   if (hash(patched) !== expected) throw new Error('The node-gyp Tar 8 patch did not produce the reviewed installer.');
   writeFileSync(sourcePath, patched);
-}
-
-if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const require = createRequire(import.meta.url);
-  const builder = createRequire(require.resolve('app-builder-lib'));
-  const rebuild = createRequire(builder.resolve('@electron/rebuild'));
-  const manifest = rebuild.resolve('node-gyp/package.json');
-  const sourcePath = join(dirname(manifest), 'lib/install.js');
-  patchNodeGyp(sourcePath);
 }

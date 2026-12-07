@@ -17,3 +17,16 @@ The rebuild verifies the release commit and the upstream diff checksum before co
 Opening a workspace with this package upgrades its Durable SQLite store to
 schema 3. A build with the official 1.7.0 runtime requires a backup taken
 before the migration to open that workspace again.
+
+## node-gyp 12.4.0
+
+The development toolchain uses `node-gyp-12.4.0-pideck.1.tgz` so native
+dependencies can build during `npm ci`. The archive contains the published
+node-gyp 12.4.0 source and license, the scoped Tar 8 header-download patch
+shared with the bundled npm, and a pinned Tar 8.1.4 dependency. The patch
+keeps the full download flowing through the checksum before the headers
+are installed. See [upstream node-gyp #3396](https://github.com/nodejs/node-gyp/pull/3396).
+
+Run `node vendor/rebuild-node-gyp.mjs` under the pinned development Node.js
+to rebuild the archive after verifying upstream npm integrity. Add
+`--check` to compare the rebuilt archive with the checked-in file.
