@@ -4,11 +4,10 @@ import { randomUUID } from "node:crypto";
 
 // A local Azure Responses endpoint speaks the real pi-ai wire protocol. No
 // application code, IPC, Durable tasks, or model adapter is replaced in the test.
-export async function openSmokeProvider({ imagePath } = {}) {
+export async function openSmokeProvider() {
   const requests = [];
   const userAgents = [];
   const failures = [];
-  const toolsForReply = imagePath ? ["read", "edit", "bash"] : ["edit", "bash"];
   const gates = new Map();
   function gate(name) {
     let current = gates.get(name);
@@ -52,13 +51,12 @@ export async function openSmokeProvider({ imagePath } = {}) {
       response.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
       emit({ type: "response.created", response: { id: responseId } });
       let item;
-      if (controlRun && controlOutputCount < 2 || !controlRun && !recovering && !queueExercise && tools.length < toolsForReply.length) {
-        const name = controlRun ? controlOutputCount === 0 ? "bash" : "write" : toolsForReply[tools.length];
+      if (controlRun && controlOutputCount < 2 || !controlRun && !recovering && !queueExercise && tools.length < 2) {
+        const name = controlRun ? controlOutputCount === 0 ? "bash" : "write" : tools.length === 0 ? "edit" : "bash";
         const args = JSON.stringify(controlRun ? controlOutputCount === 0
           ? { command: `printf 'NATIVE_${controlRun === "tool" ? "TOOL" : "RUN"}_READY\\n'; sleep 30; printf 'CANCEL_WAS_MISSED\\n'` }
           : { path: controlRun === "tool" ? "tool-cancel-result.txt" : "continue-result.txt",
             content: controlRun === "tool" ? "Tool cancelled; remaining work completed.\n" : "Continued work completed.\n" }
-          : name === "read" ? { path: imagePath }
           : name === "edit"
           ? { path: "example.ts", edits: [{ oldText: "'before'", newText: "'after'" }] }
           : { command: 'test -z "$AZURE_OPENAI_API_KEY" && cat example.ts' });

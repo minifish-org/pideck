@@ -1,58 +1,56 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
-import type { Project, Selection } from '../shared/api';
-import type { ReviewSelection } from '../ui/Message';
-import type { UiNode } from '../ui/jsx-runtime';
+import { lazy, memo, Suspense, useEffect, useState } from 'react';
+import type { ChatBlock, ChatMessage, Project, Selection } from '../shared/api';
 import { Icon } from './Icons';
 import { ImageBlock } from './ChatImage';
 import { MessageFooter } from './MessageFooter';
 import { MessageMarkdown } from './MessageMarkdown';
 import { readableError } from './conversation';
 
-export type { ReviewSelection } from '../ui/Message';
-
 const InlineDiff = lazy(() => import('./ReviewPanel').then(({ InlineDiff }) => ({ default: InlineDiff })));
+
+export type ReviewSelection = { path?: string; patch?: string; line?: number };
+type ToolBlock = Extract<ChatBlock, { type: 'tool' }>;
+
+const toolLabels: Record<string, string> = { read: 'Read', write: 'Write', edit: 'Edit', bash: 'Shell' };
 const toolIcons = { read: 'eye', write: 'filePlus', edit: 'edit', bash: 'terminal' } as const;
 
-type Column = Extract<UiNode, { kind: 'column' }>;
-type MessageNodesProps = {
-  node: Column;
-  project: Project;
-  selection?: Selection;
+function ToolCard({ block, onReview, expanded, onExpand, onCancel, selection }: {
+  block: ToolBlock;
   onReview: (selection: ReviewSelection) => void;
-};
-
-function ToolCard({ node, selection }: { node: Column; selection?: Selection }) {
+  expanded?: boolean;
+  onExpand: (id: string, expanded: boolean) => void;
+  onCancel?: (taskId: number) => Promise<void>;
+  selection?: Selection;
+}) {
   const [cancellingTask, setCancellingTask] = useState<number>();
   const [cancelError, setCancelError] = useState<string>();
-  const { chat, messageBlock: block, children } = node.props;
-  const taskId = block?.type === 'tool' ? block.taskId : undefined;
-  const active = block?.type === 'tool' && block.view.active;
-  useEffect(() => {
-    if (!active || cancellingTask !== taskId) setCancellingTask(undefined);
-    setCancelError(undefined);
-  }, [active, taskId]);
-  if (chat?.area !== 'tool' || block?.type !== 'tool') return null;
-
-  const { target, shell, label, status, description } = block.view;
-  const { open, expanded, onReveal } = chat;
+  const command = block.arguments?.command;
+  const argPath = block.arguments?.path;
+  const path = block.path ?? (typeof argPath === 'string' ? argPath : undefined);
+  const target = typeof command === 'string' ? command : path;
+  const shell = block.name === 'bash';
   const knownTool = Object.hasOwn(toolIcons, block.name);
-  const actions = children.filter(child => child.kind === 'button');
-  const texts = children.filter(child => child.kind === 'text');
-  const toggle = actions.find(child => child.props.chatAction === 'tool-toggle');
-  const cancel = actions.find(child => child.props.chatAction === 'tool-cancel');
-  const review = actions.find(child => child.props.chatAction === 'tool-review');
-  const patch = texts.find(child => child.props.chatRole === 'tool-patch');
-  const output = texts.find(child => child.props.chatRole === 'tool-output');
-  const cancelling = cancel?.props.disabled || cancellingTask === taskId && cancellingTask !== undefined;
+  const label = toolLabels[block.name] ?? block.name;
+  const showReview = (block.name === 'edit' || block.name === 'write') && path && block.status === 'done';
+  const active = block.status === 'pending' || block.status === 'running';
+  const cancelling = block.cancelling || cancellingTask === block.taskId && cancellingTask !== undefined;
+  const status = block.cancelled ? 'Cancelled' : block.status === 'error' ? 'Failed' : shell && block.status === 'done' ? 'Succeeded' : undefined;
+  const output = block.output?.trimEnd();
+  const shortOutput = output && output.length <= 420 && output.split('\n', 7).length <= 6;
+  const open = expanded ?? (Boolean(block.patch) || block.status === 'error' || (shell && Boolean(active || shortOutput)));
+  useEffect(() => {
+    if (!active || cancellingTask !== block.taskId) setCancellingTask(undefined);
+    setCancelError(undefined);
+  }, [active, block.taskId]);
 
   return (
     <details className="tool-card" open={open} data-command-expanded={shell && expanded === true || undefined}>
       <summary title={target} aria-label={[label, target].filter(Boolean).join(' ')}
-        aria-description={active && cancelling ? 'Cancelling' : description} onClick={(event) => {
+        aria-description={active ? cancelling ? 'Cancelling' : block.status === 'running' ? 'Running' : 'Queued' : status} onClick={(event) => {
         event.preventDefault();
         const selection = shell && event.detail > 0 ? window.getSelection() : null;
         if (selection && !selection.isCollapsed && selection.containsNode(event.currentTarget, true)) return;
-        toggle?.props.onPress();
+        onExpand(block.id, !open);
       }}>
         <span className="tool-icon" title={label}><Icon name={active ? 'spinner' : knownTool ? toolIcons[block.name as keyof typeof toolIcons] : 'file'}
           className={active ? 'tool-spinner' : undefined} /></span>
@@ -61,8 +59,8 @@ function ToolCard({ node, selection }: { node: Column; selection?: Selection }) 
         {status && <span className="tool-state" data-status={block.cancelled ? 'cancelled' : block.status} role="status" aria-label={status} title={status}>
           <Icon name={block.cancelled ? 'stop' : block.status === 'error' ? 'alert' : 'check'} width={14} height={14} />
         </span>}
-        {cancel && <button className="icon-button tool-cancel" type="button"
-          aria-label={cancel.props.label} title={cancelling ? 'Cancelling this tool…' : cancel.props.label}
+        {active && block.taskId !== undefined && onCancel && <button className="icon-button tool-cancel" type="button"
+          aria-label="Cancel this tool" title={cancelling ? 'Cancelling this tool…' : 'Cancel this tool'}
           disabled={Boolean(cancelling)} aria-busy={cancelling || undefined}
           onKeyDown={event => {
             if (event.key === 'Enter' || event.key === ' ') {
@@ -72,69 +70,74 @@ function ToolCard({ node, selection }: { node: Column; selection?: Selection }) 
           }} onClick={async event => {
             event.preventDefault();
             event.stopPropagation();
-            if (event.detail > 1 || cancelling) return;
-            setCancellingTask(taskId);
+            if (event.detail > 1 || cancelling || block.taskId === undefined) return;
+            setCancellingTask(block.taskId);
             setCancelError(undefined);
-            try { await cancel.props.onPress(); }
+            try { await onCancel(block.taskId); }
             catch (error) {
               setCancelError(readableError(error));
               setCancellingTask(undefined);
-              onReveal?.();
+              onExpand(block.id, true);
             }
           }}><Icon name={cancelling ? 'spinner' : 'stop'} className={cancelling ? 'tool-spinner' : undefined} width={13} height={13} /></button>}
         <Icon className="tool-caret" name="chevron" width={12} height={12} />
       </summary>
       <div className="tool-detail">
         {cancelError && <div className="tool-action-error" role="alert">{cancelError}</div>}
-        {patch && review
+        {block.patch
           ? <Suspense fallback={<div className="panel-loading" role="status">Loading diff…</div>}>
-              <InlineDiff patch={patch.props.children} onOpen={review.props.onPress} />
+              <InlineDiff patch={block.patch} onOpen={() => onReview({ path, patch: block.patch })} />
             </Suspense>
           : <>
-              {(output || patch) && <pre className="tool-output">{output?.props.children ?? patch?.props.children}</pre>}
-              {review && <button className="inline-action tool-review" type="button"
-                onClick={review.props.onPress}>{review.props.label} <span aria-hidden="true">↗</span></button>}
+              {block.output && <pre className="tool-output">{block.output}</pre>}
+              {showReview && <button className="inline-action tool-review" type="button"
+                onClick={() => onReview({ path })}>Open in Changes <span aria-hidden="true">↗</span></button>}
             </>}
-        {children.map(child => child.kind === 'image' && <ImageBlock key={child.key} {...child.props} selection={selection} />)}
+        {block.images?.map((image, index) => <ImageBlock key={index} image={image} alt={`Output from ${block.name}`} selection={selection} />)}
       </div>
     </details>
   );
 }
 
-export function ChatMessageNodes({ node, project, selection, onReview }: MessageNodesProps) {
-  const { chat, children } = node.props;
-  if (chat?.area !== 'message') return null;
-  const { view } = chat;
-  const footer = children.find(child => child.kind === 'row');
-  const footerRegion = footer?.props.chat;
-
+export const Message = memo(function Message({ message, project, selection, onReview, onFork, toolDisclosure, onToolExpand, onCancelTool }: {
+  message: ChatMessage;
+  project: Project;
+  selection?: Selection;
+  onReview: (selection: ReviewSelection) => void;
+  onFork?: (entryId: number) => void;
+  toolDisclosure: ReadonlyMap<string, boolean>;
+  onToolExpand: (id: string, expanded: boolean) => void;
+  onCancelTool?: (taskId: number) => Promise<void>;
+}) {
+  if (message.role === 'assistant' && !message.blocks.length && !message.error) return null;
+  const author = message.role === 'user' ? 'You' : 'Pideck';
+  const toolOnly = message.role === 'assistant' && message.blocks.some(block => block.type === 'tool')
+    && message.blocks.every(block => block.type === 'tool' || block.type === 'thinking');
+  const entryId = message.entryId;
+  const readingEntry = entryId ?? /^(\d+):\d+$/.exec(message.id)?.[1];
   return (
-    <article className={`chat-entry chat-entry--${view.role}`} aria-label={view.author} data-message-id={view.id}
-      data-tools-only={view.toolOnly || undefined} data-reading-entry={view.readingEntry}>
+    <article className={`chat-entry chat-entry--${message.role}`} aria-label={author} data-message-id={message.id} data-tools-only={toolOnly || undefined}
+      data-reading-entry={readingEntry}>
       <div className="message-content">
-        {children.map(child => {
-          switch (child.kind) {
+        {message.blocks.map((block, index) => {
+          switch (block.type) {
             case 'text':
-              if (child.props.chatRole === 'message-author') return null;
-              if (child.props.chatRole === 'message-error') return <div key="error" className="dialog-error">{child.props.children}</div>;
-              return <div key={child.key}>{child.props.children}</div>;
-            case 'markdown':
-              return <MessageMarkdown key={child.key} text={child.props.value} project={project} selection={selection} entryId={view.entryId}
-                streaming={view.streaming} onReview={onReview} />;
+              return message.role === 'user'
+                ? <div key={index}>{block.text}</div>
+                : <MessageMarkdown key={index} text={block.text} project={project} selection={selection} entryId={entryId}
+                  streaming={message.id === 'live-assistant'} onReview={onReview} />;
+            case 'thinking':
+              return block.text && <details className="thinking" key={index}><summary>Thinking</summary><pre>{block.text}</pre></details>;
             case 'image':
-              return <ImageBlock key={child.key} {...child.props} selection={selection} />;
-            case 'column':
-              if (child.props.messageBlock?.type === 'thinking') {
-                return <details className="thinking" key={child.key}><summary>Thinking</summary><pre>{child.props.messageBlock.text}</pre></details>;
-              }
-              return <ToolCard key={child.key} node={child} selection={selection} />;
-            default:
-              return null;
+              return <ImageBlock image={block} alt="Attached image" key={index} selection={selection} />;
+            case 'tool':
+              return <ToolCard block={block} onReview={onReview} key={block.id}
+                expanded={toolDisclosure.get(block.id)} onExpand={onToolExpand} onCancel={onCancelTool} selection={selection} />;
           }
         })}
+        {message.error && <div className="dialog-error">{message.error}</div>}
       </div>
-      {footer && footerRegion?.area === 'footer' && <MessageFooter {...footerRegion}
-        actions={footer.props.children.flatMap(child => child.kind === 'button' ? [child.props] : [])} />}
+      {(message.role === 'user' || message.completed) && <MessageFooter message={message} onFork={onFork} toolOnly={toolOnly} />}
     </article>
   );
-}
+});

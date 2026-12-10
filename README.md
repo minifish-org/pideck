@@ -1,10 +1,10 @@
 # Pideck
 
-Pideck is a local coding workspace powered by Pi Durable. Open a project in the Electron desktop app or in a terminal. The desktop app also provides a Git review panel and an interactive shell.
+Pideck is a local coding workspace powered by Pi Durable. Open a project in the Electron desktop app to work with the coding agent, review Git changes, and use an interactive project shell.
 
 ## Install and requirements
 
-Download versioned builds from [GitHub Releases](https://github.com/minifish-org/pideck/releases). The v0.1.19 download targets macOS 14 or later on Apple Silicon (arm64). It is ad-hoc signed, without Developer ID signing or Apple notarization. macOS may refuse to open a downloaded build. Do not disable Gatekeeper or other system protections to install it; building from source is available below.
+Download versioned builds from [GitHub Releases](https://github.com/minifish-org/pideck/releases). The v0.1.20 download targets macOS 14 or later on Apple Silicon (arm64). It is ad-hoc signed, without Developer ID signing or Apple notarization. macOS may refuse to open a downloaded build. Do not disable Gatekeeper or other system protections to install it; building from source is available below.
 
 Install Git and keep it on `PATH` for change review. Windows also needs [Git for Windows](https://gitforwindows.org/) with Git Bash for the agent's `bash` tool; PowerShell alone does not provide that tool. Packaged builds include their own Node.js, npm, npx, and Playwright CLI, so a separate Node.js installation is unnecessary for normal packaged use. The first browser task needs an internet connection to obtain Playwright's matching browser and FFmpeg directly from their upstream download services; later tasks reuse the application-data cache.
 
@@ -12,13 +12,13 @@ Install Git and keep it on `PATH` for change review. Windows also needs [Git for
 | --- | --- |
 | macOS | macOS 14 or later, as required by the pinned browser installer. The packaged workflow has been exercised on Apple Silicon (arm64); Intel (x64) is a packaging target awaiting native acceptance. |
 | Windows | x64 packaging target. Git for Windows/Git Bash is required; native acceptance is pending. |
-| Linux | x64 and arm64 packaging targets, with Chromium's supported operating-system libraries and a working desktop secret store. Native acceptance is pending. |
+| Linux | x64 and arm64 packaging targets, with Chromium's supported operating-system libraries. Native acceptance is pending. |
 
 These are packaging targets, not a claim that every operating-system release or architecture has completed product acceptance. Release notes must state the targets actually tested for that artifact.
 
 ## Run locally
 
-Use Node.js 24.22.3 for Electron and TUI development, matching `.nvmrc` and CI. Follow the Git/Bash requirements above. Native dependencies may require your platform's C/C++ build tools if a matching prebuilt binary is unavailable.
+Use Node.js 24.22.3 for development, matching `.nvmrc` and CI. Follow the Git/Bash requirements above. Native dependencies may require your platform's C/C++ build tools if a matching prebuilt binary is unavailable.
 
 ```sh
 npm ci --engine-strict
@@ -63,34 +63,11 @@ Links in replies open project files in **Changes** and web pages in your browser
 
 Choose **View → Appearance → Follow System, Light, or Dark** to change the whole app’s appearance, including terminals, diffs, menus, and dialogs. Pideck remembers the choice. Existing profiles keep Dark until you choose otherwise; new profiles follow the system. Switching appearance keeps running shells, terminal output, and the selected diff, layout, and scroll position.
 
-Pideck saves API keys and sign-ins entered under **Model providers** in `provider-credentials.json` in the profile. The desktop and terminal read the same file on demand. Pideck manages the file independently of the operating system credential store and Pi CLI. On macOS and Linux the file is owned by the current user with mode `0600`. On Windows it relies on the user profile’s access controls. The file contains plaintext credentials, so protect it and its backups as you would the keys themselves. Keep custom profiles outside Git working trees, or make sure Git ignores `provider-credentials.json` and its temporary files before saving credentials there.
+Pideck saves API keys and sign-ins entered under **Model providers** in `provider-credentials.json` in the profile. Pideck manages the file independently of the operating system credential store and Pi CLI. On macOS and Linux the file is owned by the current user with mode `0600`. On Windows it relies on the user profile’s access controls. The file contains plaintext credentials, so protect it and its backups as you would the keys themselves. Keep custom profiles outside Git working trees, or make sure Git ignores `provider-credentials.json` and its temporary files before saving credentials there.
 
 If you used a version with an encrypted credential store, reconnect each provider once in the desktop app. Pideck leaves the old encrypted files in place and uses the new file for saved connections. If an interrupted run reports a missing connection after upgrade, reconnect its provider and use **Continue**.
 
 A saved connection that fails its availability check can still be changed or removed. Failed runs retain a bounded, redacted provider diagnostic when available. Supported provider environment variables are available to pi-ai in the trusted workspace process. Pideck excludes them from tool, review, and terminal subprocess environments.
-
-## Run in a terminal
-
-Use the same Node.js 24.22.3 setup as Electron. After installing the dependencies, build and launch the terminal client.
-
-```sh
-npm run build
-npm run start:tui
-```
-
-The terminal opens the saved workspace. A `pideck` launcher on your `PATH` can open that workspace from any directory. Choose **Add project** on the welcome screen or in the sidebar, enter the path in **Project directory**, then press Enter or choose **Open project**. To open an existing project at startup, pass its directory as a positional argument or with `--project <path>`. Use `--session <id>` or `--model <provider/id>` to start at a specific conversation or model.
-
-Manage model connections under **Model providers** in the desktop app. When the terminal opens that same profile, it uses its saved API keys and OAuth connections directly. Use `--env-only` to supply pi-ai provider environment variables, such as `DEEPSEEK_API_KEY`, without reading the saved credentials file.
-
-Both clients use the same local project and conversation stores by default. Only one client can own a data directory at a time. Quit the other client before reopening that directory, or give the terminal a separate profile with `--data-dir /path/to/profile`. TUI also locks the metadata database used by older Electron builds. If interrupted work needs a provider the terminal cannot access, reopen the profile with the matching desktop app or supply the required connection in the terminal environment. The interrupted work stays recoverable.
-
-Both clients open a draft when you use a project's **+** button and create the session on its first send. In the same profile, you can leave an unsent message in one client, close it, and continue editing in the other. Draft text, attachments, model and thinking choices, and in-progress queue edits are saved in the shared workspace. Each client keeps its own interface preferences. The terminal focuses the message field when you open or switch sessions and jumps to the latest message when a send is accepted. Tab moves between controls. Use Enter to send, Ctrl+J or Shift+Enter for a newline, **Stop** to cancel a running task, and **Continue** when that run can resume.
-
-Use **Show sidebar** in the title bar to open projects and sessions. The sidebar docks beside chat in a wide terminal and opens as a drawer in a narrow one. Select a session to return to its composer, or press Escape to close the drawer and return focus to the sidebar toggle. Use **Search sessions** in the sidebar to find a session by title or project. Choose the title or use **Session actions** to rename a session. **Session actions** also opens session details and context compaction and offers session and project removal. In very narrow terminals, the title bar shows **≡** for the sidebar and **…** for session actions.
-
-**Changes** shows changed files and their text patches and refreshes as files change. It opens beside the conversation in a wide terminal and uses the main pane in a narrow one. Press Escape or use **Back to chat** to close it. **Open project file…** reads a file by project-relative path, optionally with a line fragment such as `src/index.ts#L20`. A tool card can open its saved patch. **Model** opens a dialog for finding configured models and choosing a thinking level. **Queued messages** lets you reorder, edit, steer or discard a pending follow-up. With an image-capable model, **Attach images** accepts a PNG or JPEG path.
-
-Click a tool's **[+]** to open its log and **[−]** to close it. Use the mouse wheel or drag the scrollbar thumb to review earlier messages. With the transcript focused, Home and End jump to the beginning and end. PNG and JPEG previews use the terminal's image support or colored character cells. Other formats retain a descriptive label. Use Electron for graphical review and diffs, the embedded shell, graphical provider management, and system notifications.
 
 ## Data and privacy
 
@@ -104,7 +81,7 @@ Conversations, queued work, tool output, drafts, browser session state, interfac
 | Windows | `%APPDATA%\pideck\` |
 | Linux | `$XDG_CONFIG_HOME/pideck/`, or `~/.config/pideck/` when unset |
 
-An explicit `--user-data-dir` changes that location. `workspace.sqlite` stores project/session metadata and shared drafts, including attachments. `conversations.sqlite` stores Durable state, and `tool-output/` stores larger tool results. On upgrade, open both clients in turn before resuming edits if you previously used both. Each imports its legacy drafts on first launch. If a shared draft has already been edited or cleared, it takes precedence over a later legacy import. The original desktop records stay in browser storage, and the terminal saves its original records in `terminal-ui.json.legacy-drafts`. View preferences stay in desktop local storage or the terminal's `terminal-ui.json`. Isolated Playwright profiles and screenshots are kept under `automation/`. Temporary browser sockets may also exist in the operating system's temporary directory. These profiles are separate from your normal browser profile, but pages and browser state can still contain private information.
+An explicit `--user-data-dir` changes that location. Continue using the same data directory after upgrading. `workspace.sqlite` stores project and session metadata and drafts, including attachments. `conversations.sqlite` stores Durable state, and `tool-output/` stores larger tool results. View preferences stay in the desktop app's local storage. Isolated Playwright profiles and screenshots are kept under `automation/`. Temporary browser sockets may also exist in the operating system's temporary directory. These profiles are separate from your normal browser profile, but pages and browser state can still contain private information.
 
 Use **Remove** in Pideck to remove a session or project and its associated saved work; project files are kept. Provider connections are managed separately under **Model providers**. The data directory, backups, and data already sent to a provider survive uninstalling the application. To discard an entire local profile, quit Pideck before deleting its data directory. This also loses its remaining conversations, drafts, settings, and saved connection file; deletion is not a promise of forensic erasure or backup removal.
 
@@ -134,22 +111,19 @@ The first updater-enabled macOS build must be installed once manually: v0.1.1 an
 
 ## Verify and package
 
-Pull requests run the Electron frontend workflow through Durable and Playwright CLI and exercise the terminal client in a real PTY with tmux. Version tags and the workflow's opt-in manual native check also package a macOS app and run packaged, reliability and native lifecycle smoke checks. These checks do not publish a release.
+Pull requests run the Electron frontend workflow through Durable and Playwright CLI. Version tags and the workflow's opt-in manual native check also package a macOS app and run packaged, reliability and native lifecycle smoke checks. These checks do not publish a release.
 
 ```sh
 npm run typecheck
-npm run typecheck:tui
 npm test
 npm audit --audit-level=moderate
 npm audit --prefix resources/npm-runtime --omit=dev --audit-level=moderate
 npm run check:licenses
 npm run verify:frontend
-# The terminal check needs tmux and a preceding npm run build
-npm run verify:terminal
 npm run package
 npm run check:distribution -- --report output/playwright/distribution.json
 npm run smoke:packaged
-npm run smoke:credentials # macOS: packaged GUI and terminal credential reuse after restart
+npm run smoke:credentials # macOS: packaged credential reuse after restart
 npm run smoke:reliability # macOS: renderer crash recovery and safe native shell recycling
 ```
 
@@ -176,7 +150,7 @@ Run `node scripts/smoke-native.mjs` on macOS after packaging for windowless work
 
 On macOS, packaging lets electron-builder select an available signing certificate and respects explicit signing configuration and supported `CSC_*` inputs. With no signing configuration and no usable macOS application identity, the local packaging script sets `mac.sign.identity` to `-` for ad-hoc signing. It uses the pinned builder's identity filtering, so an iOS-only certificate does not suppress the fallback. A failed identity lookup stops packaging. An ad-hoc development bundle is not a Developer ID signed or notarized release.
 
-On macOS, `npm run smoke:credentials` uses the packaged desktop app, the built terminal client, and tmux. It enters a dummy key through the desktop form in a disposable profile, checks the file owner and mode, and verifies that both clients can send authenticated requests to a local fixture after restarting. Use `-- --app /path/to/Pideck.app` to test a different package output directory.
+On macOS, `npm run smoke:credentials` enters a dummy key through the packaged desktop app in a disposable profile, checks the file owner and mode, and verifies that the app can send authenticated requests to a local fixture after restarting. Use `-- --app /path/to/Pideck.app` to test a different package output directory.
 
 ## License and source
 

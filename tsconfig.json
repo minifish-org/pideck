@@ -12,6 +12,5 @@
     "verbatimModuleSyntax": true,
     "types": ["node", "vite/client"]
   },
-  "include": ["src", "test", "scripts", "vite.config.ts"],
-  "exclude": ["src/tui/index.ts", "src/tui/renderer.ts"]
+  "include": ["src", "test", "scripts", "vite.config.ts"]
 }

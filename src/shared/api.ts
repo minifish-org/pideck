@@ -79,7 +79,7 @@ export type StoredDraft = {
 };
 export type StoredDraftScope = { projectId: string; draftId: string };
 export type StoredDraftItem = StoredDraftScope & { draft: StoredDraft };
-export type DraftImportSource = "desktop" | "terminal";
+export type DraftImportSource = "desktop";
 export type SendChat = Selection & {
   text: string;
   model: ModelRef;

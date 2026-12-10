@@ -1,16 +1,14 @@
-import type { ModelCatalog, Pideck, Project, Selection, Session, Thinking } from "../shared/api";
+import type { ModelCatalog, Pideck, Project, Selection, Session } from "../shared/api";
 import { normalizeSessionTitle } from "../shared/session-title";
 import { readableError } from "./conversation";
 import { acceptStartedDraft, emptyDraft, newSessionDraft, retainKeys, without } from "./draft";
 import type { Draft, Drafts } from "./draft";
-import { activeItem } from "./navigation";
 
 export type ReadingPosition = { messageId: string; entryId: number; offset: number };
 export type WorkspacePreferences = {
   projectId?: string;
   sessions: Record<string, string>;
   model?: string;
-  projectThinking?: Record<string, Thinking>;
   reading: Record<string, Record<string, ReadingPosition>>;
   navigation: boolean;
   navigationWidth?: number;
@@ -34,6 +32,10 @@ export function workspaceDefaults(): WorkspacePreferences {
   return { sessions: {}, reading: {}, navigation: true, reviewPaths: {} };
 }
 
+function activeItem<T extends Project | Session>(items: readonly T[] | undefined, id?: string) {
+  return items?.find(item => item.id === id) ?? items?.[0];
+}
+
 function withSelection(data: WorkspaceData) {
   const project = activeItem(data.projects, data.preferences.projectId);
   const sessions = project && data.sessionLists[project.id];
@@ -43,8 +45,6 @@ function withSelection(data: WorkspaceData) {
   const draft = (project && data.drafts[project.id]?.[draftId]) ?? emptyDraft;
   return { ...data, project, sessions, session, draftId, draft };
 }
-
-export type WorkspaceState = ReturnType<typeof withSelection>;
 
 export function createWorkspace(api: Pideck, {
   preferences = workspaceDefaults(), drafts: initialDrafts = {},
@@ -69,11 +69,6 @@ export function createWorkspace(api: Pideck, {
 
   function setPreferences(update: (current: WorkspacePreferences) => WorkspacePreferences) {
     publish({ preferences: update(state.preferences) });
-  }
-
-  function restoreDrafts(drafts: Drafts) {
-    initialDrafts = drafts;
-    publish({ drafts });
   }
 
   function selectProject(id: string) {
@@ -149,8 +144,6 @@ export function createWorkspace(api: Pideck, {
         drafts: retainKeys(state.drafts, id => !Object.hasOwn(initialDrafts, id) || available.has(id)),
         preferences: {
           ...current, projectId, sessions,
-          projectThinking: current.projectThinking && retainKeys(current.projectThinking,
-            id => !Object.hasOwn(initialPreferences.projectThinking ?? {}, id) || available.has(id)),
           reading: retainKeys(current.reading, id => !Object.hasOwn(initialPreferences.reading, id) || available.has(id)),
           reviewPaths: retainKeys(current.reviewPaths, id => !Object.hasOwn(initialPreferences.reviewPaths, id) || available.has(id)),
         },
@@ -291,14 +284,13 @@ export function createWorkspace(api: Pideck, {
         sessions: !sessionId || ids.has(current.sessions[projectId]) ? without(current.sessions, projectId) : current.sessions,
         reading: reading && Object.keys(reading).length ? { ...current.reading, [projectId]: reading } : without(current.reading, projectId),
         reviewPaths: sessionId ? current.reviewPaths : without(current.reviewPaths, projectId),
-        projectThinking: sessionId || !current.projectThinking ? current.projectThinking : without(current.projectThinking, projectId),
       },
     });
     saveSelection();
   }
 
   const actions = {
-    setPreferences, selectProject, selectSession, openDraft, updateDraft, rememberReading, restoreDrafts,
+    setPreferences, selectProject, selectSession, openDraft, updateDraft, rememberReading,
     recordProject, recordSession, renameSession, forkSession, attachStartedSession, forgetRemoval,
     refreshProjects, refreshSessions,
     refreshModels: () => loadModels(false).catch(() => {}),
@@ -315,5 +307,3 @@ export function createWorkspace(api: Pideck, {
     removed,
   };
 }
-
-export type WorkspaceActions = ReturnType<typeof createWorkspace>["actions"];

@@ -8,7 +8,6 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { _electron } from "playwright";
 import { openSmokeProvider } from "./smoke-provider.mjs";
-import { openTerminalPty } from "./verify-terminal.mjs";
 
 const { values } = parseArgs({ options: { app: { type: "string" }, help: { type: "boolean", short: "h" } } });
 if (values.help) {
@@ -16,7 +15,6 @@ if (values.help) {
   process.exit(0);
 }
 assert.equal(process.platform, "darwin", "The packaged credential smoke test currently supports macOS.");
-execFileSync("tmux", ["-V"], { stdio: "ignore" });
 const repository = fileURLToPath(new URL("../", import.meta.url));
 const bundle = await realpath(values.app ? resolve(values.app) : join(repository, "release", `mac-${process.arch}`, "Pideck.app"));
 assert.equal(basename(bundle), "Pideck.app");
@@ -36,7 +34,7 @@ const obsoleteBlob = "old encrypted credential fixture";
 const fixtureKey = "pideck-smoke-key";
 const reply = "Package stream verified with the real coding tools.";
 // Supply only a loopback provider URL. A key inherited from the test runner
-// would hide a regression when either client reopens the saved credentials.
+// would hide a regression when the desktop reopens the saved credentials.
 const environment = { HOME: home, XDG_CONFIG_HOME: join(root, "config"),
   GOOGLE_APPLICATION_CREDENTIALS: join(root, "absent-google-credentials"), COLORTERM: "truecolor" };
 for (const name of ["PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR"]) {
@@ -45,7 +43,6 @@ for (const name of ["PATH", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TM
 
 let provider;
 let app;
-let terminal;
 const processIds = new Set();
 
 async function launch() {
@@ -94,20 +91,6 @@ function requested(message) {
   return provider.requests.some(request => JSON.stringify(request.input.findLast(item => item.role === "user")?.content)?.includes(message));
 }
 
-async function terminalRound(sessionId, message) {
-  terminal = openTerminalPty(["--data-dir", profile, "--project", project, "--session", sessionId,
-    "--model", "azure/gpt-4.1"], { env: environment, columns: 144, rows: 65 });
-  const before = await terminal.waitFor("the restored session", screen => screen.includes(reply) && screen.includes("Message Pideck"));
-  terminal.paste(message);
-  await terminal.waitFor("the typed message", screen => screen.includes(message));
-  terminal.key("Enter");
-  await terminal.waitFor("a fresh reply authenticated with the saved key", screen => requested(message)
-    && screen.includes(message) && screen.split(reply).length > before.split(reply).length, 20_000);
-  await terminal.exit(130);
-  terminal.close();
-  terminal = undefined;
-}
-
 try {
   await Promise.all([profile, home, project].map(directory => mkdir(directory, { mode: 0o700 })));
   await writeFile(obsoletePath, obsoleteBlob, { mode: 0o600 });
@@ -132,7 +115,7 @@ try {
 
   const cold = await launch();
   const catalog = await cold.evaluate(() => window.pideck.invoke("model:list"));
-  assert.equal(catalog.savedConnectionsPending, true, "The new process did not discover the shared credential file.");
+  assert.equal(catalog.savedConnectionsPending, true, "The new process did not discover the saved credential file.");
   const modelName = catalog.models.find(model => model.provider === "azure" && model.id === "gpt-4.1")?.name;
   assert.ok(modelName, "The expected fixture model is unavailable.");
   await cold.getByRole("button", { name: "Model", exact: true }).click();
@@ -152,14 +135,11 @@ try {
   assert.equal(sessions.length, 1);
   await quit();
 
-  await terminalRound(sessions[0].id, "Check the saved connection in the terminal.");
-  await terminalRound(sessions[0].id, "Check the saved terminal connection after restart.");
   assert.equal(provider.failures.length, 0, "The local provider rejected a request.");
   assert.ok(await readSavedFile() === saved && await readFile(obsoletePath, "utf8") === obsoleteBlob,
     "A restart changed the saved or obsolete credential file.");
-  console.log("Desktop setup, owner-only credential file, packaged desktop restart, and independent terminal restart passed.");
+  console.log("Desktop setup, owner-only credential file, and authenticated packaged desktop restart passed.");
 } finally {
-  terminal?.close();
   try { await app?.close(); } finally {
     await provider?.close();
     await rm(root, { recursive: true, force: true });

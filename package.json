@@ -1,6 +1,6 @@
 {
   "name": "pideck",
-  "version": "0.1.19",
+  "version": "0.1.20",
   "description": "A desktop workspace for coding with Pi Durable.",
   "license": "AGPL-3.0-only",
   "private": true,
@@ -15,12 +15,9 @@
     "prepare:automation": "node scripts/package-assets.mjs",
     "build": "node scripts/build.mjs && vite build",
     "start": "electron .",
-    "start:tui": "node scripts/start-tui.mjs",
     "typecheck": "tsc --noEmit",
-    "typecheck:tui": "tsc -p tsconfig.tui.json",
     "test": "tsx --test test/*.test.ts",
     "package": "npm run build && node scripts/package.mjs",
-    "verify:terminal": "node scripts/verify-terminal.mjs",
     "verify:frontend": "npm run prepare:automation && npm run build && tsx scripts/verify-frontend.ts",
     "smoke:packaged": "node scripts/smoke-packaged.mjs",
     "smoke:reliability": "node scripts/smoke-reliability.mjs",
@@ -35,11 +32,7 @@
     "@earendil-works/pi-ai": "1.7.0",
     "@earendil-works/pi-durable": "file:vendor/pi-durable-1.7.0-pideck.1.tgz",
     "diff": "9.0.0",
-    "jpeg-js": "0.4.4",
-    "mdast-util-from-markdown": "2.1.0",
-    "node-pty": "1.1.0",
-    "pngjs": "7.0.0",
-    "tui": "0.2.1"
+    "node-pty": "1.1.0"
   },
   "devDependencies": {
     "@electron/asar": "4.3.4",
@@ -49,7 +42,6 @@
     "@types/hast": "3.0.5",
     "@types/mdast": "4.0.4",
     "@types/node": "^22.20.5",
-    "@types/pngjs": "6.0.5",
     "@types/react": "^19.3.0",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "6.3.0",
@@ -118,7 +110,7 @@
     "fileOptions": {
       "files": [
         "dist/**/*",
-        "!dist/tui/**/*",
+        "!dist/tui{,/**}",
         "!dist/**/provider-credentials*",
         "!dist/**/provider-keys.json",
         "package.json",

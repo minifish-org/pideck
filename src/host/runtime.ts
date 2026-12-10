@@ -36,7 +36,6 @@ import { SessionActivities } from "./session-activity.js";
 import { reviewWrites } from "./write-review.js";
 import { Automation } from "./automation.js";
 import { resolveReplyImage } from "./reply-images.js";
-import { requireRecoveryCredentials } from "./recovery-credentials.js";
 
 const context = BACKGROUND_CONTEXT;
 // Keep most of the utility process's shutdown deadline for storage and browser cleanup.
@@ -195,7 +194,6 @@ export class Runtime {
     closedWindows: readonly number[] = [],
     automationOptions?: { resourcesDirectory: string; stateDirectory: string; launcherPath?: string },
     appVersion?: string,
-    options: { terminal?: true } = {},
   ): Promise<Runtime> {
     await mkdir(dataDir, { recursive: true, mode: 0o700 });
     const workspaceLease = claimWorkspace(dataDir);
@@ -204,7 +202,7 @@ export class Runtime {
     try {
       const credentials = typeof credentialSource === "function" ? await credentialSource() : credentialSource;
       savedCredentials = credentials instanceof PersistentCredentials ? credentials : undefined;
-      const metadata = openedMetadata = new Metadata(join(dataDir, "workspace.sqlite"), options.terminal);
+      const metadata = openedMetadata = new Metadata(join(dataDir, "workspace.sqlite"));
       const durablePath = join(dataDir, "conversations.sqlite");
       const outputRoot = join(dataDir, "tool-output");
       const models = suppliedModels ?? builtinModels({
@@ -239,15 +237,6 @@ export class Runtime {
           projectInstructions,
         ],
       }));
-      if (options.terminal) {
-        // Read-only opens neither recover nor dispatch tasks. If this client
-        // cannot resume them, leave their durable task records for Electron.
-        const { harness: viewer } = await openHarness(durablePath, { models, registry, readOnly: true });
-        try {
-          await requireRecoveryCredentials(viewer, models, () => savedCredentials?.unlock());
-        }
-        finally { await viewer.close(context); }
-      }
       const { storage, harness } = await openHarness(durablePath, {
         models,
         registry,

@@ -1,8 +1,7 @@
 import { useEffect, useState } from 'react';
-import { formatRunDuration, type RunTiming } from '../ui/chat';
 import { Icon } from './Icons';
 
-export function RunClock({ startedAt, endedAt }: RunTiming) {
+export function RunClock({ startedAt, endedAt }: { startedAt: number; endedAt?: number }) {
   const [now, setNow] = useState(() => endedAt ?? Date.now());
   useEffect(() => {
     if (endedAt !== undefined) return;
@@ -19,7 +18,10 @@ export function RunClock({ startedAt, endedAt }: RunTiming) {
     };
   }, [startedAt, endedAt]);
 
-  const elapsed = formatRunDuration({ startedAt, endedAt }, now);
+  const seconds = Math.max(0, Math.floor(((endedAt ?? now) - startedAt) / 1_000));
+  const hours = Math.floor(seconds / 3_600);
+  const minutes = String(Math.floor(seconds % 3_600 / 60)).padStart(2, '0');
+  const elapsed = `${hours ? `${hours}:` : ''}${minutes}:${String(seconds % 60).padStart(2, '0')}`;
   return <span className="run-clock" role="timer" aria-label="Elapsed time" aria-live="off"
     data-started-at={startedAt} data-ended-at={endedAt} title="Elapsed time">
     <Icon name="timer" width={13} height={13} /><span>{elapsed}</span>

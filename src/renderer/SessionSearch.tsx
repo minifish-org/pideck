@@ -1,7 +1,7 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { Project, Session } from '../shared/api';
 import { Icon } from './Icons';
-import { searchSessions } from '../ui/session-search';
+import { searchSessions } from './session-search';
 import './navigation-overlays.css';
 
 export function SessionSearch({ projects, sessions, errors, onSelect, onRetry, onClose }: {

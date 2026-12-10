@@ -230,7 +230,6 @@
 .workspace-layout svg { position: absolute; inset-inline-end: 8px; inset-block-start: 10px; color: var(--fgColor-muted); pointer-events: none; }
 
 .workspace-review-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; background: var(--diff-surface); }
-.workspace-review-scroll[data-file-preview] { overscroll-behavior-y: contain; }
 
 .workspace-diff {
   display: block;

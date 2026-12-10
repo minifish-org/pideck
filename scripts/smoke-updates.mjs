@@ -14,7 +14,9 @@ import { prepareUpdaterTools } from "./update-assets.mjs";
 
 const repository = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const outputRoot = join(repository, "output", "auto-update");
-const versions = { installed: "99.0.0", update: "99.0.1" };
+const fixtureVersions = { installed: "99.0.0", update: "99.0.1" };
+const draftImage = { name: "upgrade-draft.png", mimeType: "image/png",
+  data: "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=" };
 const json = value => JSON.stringify(value, null, 2) + "\n";
 const exists = path => stat(path).then(() => true, () => false);
 const xml = value => String(value).replace(/[<>&"']/g, character => ({ "<": "&lt;", ">": "&gt;", "&": "&amp;", '"': "&quot;", "'": "&apos;" })[character]);
@@ -35,8 +37,8 @@ function isolatedEnvironment(endpoint) {
   return { ...environment, AZURE_OPENAI_API_KEY: "pideck-smoke-key", AZURE_OPENAI_BASE_URL: endpoint };
 }
 
-async function waitForPersistedDraft(page, { projectId, sessionId, text, revised, legacy = false }) {
-  const result = await page.waitForFunction(async ({ projectId, sessionId, text, revised, legacy }) => {
+async function waitForPersistedDraft(page, { projectId, sessionId, text, revised, model, thinking, attachment, legacy = false }) {
+  const result = await page.waitForFunction(async ({ projectId, sessionId, text, revised, model, thinking, attachment, legacy }) => {
     let saved;
     try {
       saved = (await window.pideck.invoke("draft:list")).find(item => item.projectId === projectId && item.draftId === sessionId)?.draft;
@@ -44,10 +46,18 @@ async function waitForPersistedDraft(page, { projectId, sessionId, text, revised
       if (!legacy) throw error;
       saved = JSON.parse(localStorage.getItem(`pideck.draft.v1/${projectId}/${sessionId}`) ?? "null");
     }
-    return saved?.text === text && saved.queueEdit?.text === revised && saved;
-  }, { projectId, sessionId, text, revised, legacy });
+    return saved?.text === text && saved.queueEdit?.text === revised
+      && (!model || saved.model === model) && (!thinking || saved.thinking === thinking)
+      && (!attachment || saved.attachmentsKey) && saved;
+  }, { projectId, sessionId, text, revised, model, thinking, attachment, legacy });
   try { return await result.jsonValue(); }
   finally { await result.dispose(); }
+}
+
+async function verifyDraftImage(page, { projectId, sessionId, attachmentsKey }) {
+  const images = await page.evaluate(scope => window.pideck.invoke("draft:images-read", scope),
+    { projectId, draftId: sessionId, key: attachmentsKey });
+  assert.deepEqual(images, [draftImage], "The draft image payload changed.");
 }
 
 function ownProcesses(executable) {
@@ -220,11 +230,15 @@ print(json.dumps(result))
 `, profile, offline ? "offline" : "live"]));
 }
 
-export async function prepareUpdateAcceptance({ baseApp, directory, automaticChecks = false } = {}) {
+export async function prepareUpdateAcceptance({ baseApp, previousApp, directory, automaticChecks = false } = {}) {
   assert.equal(process.platform, "darwin", "This acceptance harness exercises native macOS Sparkle updates.");
   assert.ok(baseApp && isAbsolute(baseApp), "Pass the absolute path to a freshly built Pideck.app.");
   assert.ok(await exists(join(baseApp, "Contents", "Resources", "native", "pideck-sparkle.node")));
   command("/usr/bin/codesign", ["--verify", "--deep", "--strict", baseApp]);
+  if (previousApp) command("/usr/bin/codesign", ["--verify", "--deep", "--strict", previousApp]);
+  const versions = previousApp
+    ? { installed: readInfo(previousApp).CFBundleVersion, update: readInfo(baseApp).CFBundleVersion }
+    : fixtureVersions;
   const id = randomUUID();
   const name = `pideck-update-verification-${id}`;
   const identity = `works.pideck.update-verification.${id}`;
@@ -287,7 +301,7 @@ export async function prepareUpdateAcceptance({ baseApp, directory, automaticChe
     const publicKey = createPublicKey(privateKey).export({ format: "der", type: "spki" }).subarray(-32).toString("base64");
     await writeFile(privateFile, seed.toString("base64") + "\n", { mode: 0o600 });
     const configuration = { name, identity, publicKey, feedUrl, directory: run };
-    executable = await patchCandidate(baseApp, installed, { ...configuration, version: versions.installed, automaticChecks });
+    executable = await patchCandidate(previousApp ?? baseApp, installed, { ...configuration, version: versions.installed, automaticChecks });
     await patchCandidate(baseApp, candidate, { ...configuration, version: versions.update });
     const archive = join(run, "good.zip");
     command("/usr/bin/ditto", ["-c", "-k", "--sequesterRsrc", "--keepParent", candidate, archive]);
@@ -312,7 +326,7 @@ export async function prepareUpdateAcceptance({ baseApp, directory, automaticChe
     await mkdir(project);
     await writeFile(join(project, "README.md"), "# Isolated Pideck update acceptance\nThis directory contains only disposable verification data.\n");
     artifactsReady = true;
-    record("prepared", { baseApp, ...publicState(), publicKey, archiveBytes: size });
+    record("prepared", { baseApp, previousApp, ...publicState(), publicKey, archiveBytes: size });
     await saveState();
   } catch (error) {
     server.closeAllConnections();
@@ -507,6 +521,12 @@ export async function prepareUpdateAcceptance({ baseApp, directory, automaticChe
     }
     const ids = await queue.getByRole("listitem").evaluateAll(rows => rows.map(row => row.dataset.queueId));
     await prompt.fill(draft);
+    if (previousApp) {
+      await page.locator('input[type="file"]').setInputFiles({
+        name: draftImage.name, mimeType: draftImage.mimeType, buffer: Buffer.from(draftImage.data, "base64"),
+      });
+      await page.getByRole("button", { name: "Preview attached image 1", exact: true }).waitFor();
+    }
     await queue.getByRole("listitem").filter({ hasText: original }).getByRole("button", { name: "Edit message", exact: true }).click();
     const editor = page.getByRole("textbox", { name: "Edit queued message", exact: true });
     await page.waitForFunction(text => document.querySelector('textarea[aria-label="Edit queued message"]')?.value === text, original);
@@ -523,11 +543,33 @@ export async function prepareUpdateAcceptance({ baseApp, directory, automaticChe
     assert.equal(projects[0].directory, project);
     const sessions = await page.evaluate(projectId => window.pideck.invoke("session:list", { projectId }), projects[0].id);
     assert.equal(sessions.length, 1);
-    await waitForPersistedDraft(page, { projectId: projects[0].id, sessionId: sessions[0].id, text: draft, revised, legacy: true });
+    const projectId = projects[0].id;
+    const sessionId = sessions[0].id;
+    const saved = await waitForPersistedDraft(page, { projectId, sessionId, text: draft, revised,
+      attachment: Boolean(previousApp), legacy: !previousApp });
+    let unsent;
+    if (previousApp) {
+      await verifyDraftImage(page, { projectId, sessionId, attachmentsKey: saved.attachmentsKey });
+      const reasoning = catalog.models.find(model => model.configured && model.provider === "azure" && model.id === "gpt-5-mini");
+      assert.ok(reasoning?.thinking.length > 1, "The saved model and thinking fixture is unavailable.");
+      await page.getByRole("button", { name: `New session in ${projects[0].name}`, exact: true }).click();
+      await page.getByRole("button", { name: "Model", exact: true }).click();
+      await menu.getByRole("searchbox", { name: "Search models" }).fill(reasoning.id);
+      await menu.getByRole("button", { name: /\bAzure\b/i }).filter({ has: page.getByText(reasoning.name, { exact: true }) }).click();
+      await menu.getByRole("slider", { name: "Thinking level" }).press("End");
+      await page.keyboard.press("Escape");
+      unsent = { projectId, sessionId: "draft", text: "UPDATE unsent project draft",
+        model: `${reasoning.provider}/${reasoning.id}`, thinking: reasoning.thinking.at(-1) };
+      await prompt.fill(unsent.text);
+      await waitForPersistedDraft(page, unsent);
+      await page.locator(`#nav-session-${sessionId}`).click();
+      await editor.waitFor();
+    }
     const metadata = readMetadata(profile);
     assert.equal(metadata.workspaceIntegrity, "ok");
     assert.equal(metadata.conversationIntegrity, "ok");
-    seeded = { marker, original, revised, following, draft, ids, projects, sessions, metadata, modelRequests: provider.requests.length,
+    seeded = { marker, original, revised, following, draft, ids, projects, sessions, metadata,
+      attachmentsKey: saved.attachmentsKey, unsent, modelRequests: provider.requests.length,
       localStorage: await page.evaluate(() => Object.fromEntries(Object.keys(localStorage).filter(key => key.startsWith("pideck.")).map(key => [key, localStorage.getItem(key)]))),
       mainPid: app.process().pid,
       workspacePids: await app.evaluate(({ app }) => app.getAppMetrics().filter(metric => metric.name === "Pideck workspace").map(metric => metric.pid)) };
@@ -555,13 +597,13 @@ export async function prepareUpdateAcceptance({ baseApp, directory, automaticChe
     return result;
   }
 
-  async function reopenAndVerify() {
+  async function reopenAndVerify({ nativeInstallation = true } = {}) {
     assert.ok(seeded, "Seed a real project/session before updating.");
     assert.equal(readInfo(installed).CFBundleVersion, versions.update, "The installation did not swap to the new version.");
     command("/usr/bin/codesign", ["--verify", "--deep", "--strict", installed]);
     const inspection = await inspectInstallation();
     assert.ok(inspection.events.some(event => event.event === "will-quit" && event.version === versions.installed
-      && event.workspacePids.length === 0), "The old workspace must close before native installation quits the app.");
+      && (!nativeInstallation || event.workspacePids.length === 0)), "The previous app must quit cleanly.");
     assert.deepEqual(inspection.metadata.projects, seeded.metadata.projects, "Project identity was lost.");
     assert.deepEqual(inspection.metadata.sessions.map(({ id, conversationId, projectId }) => ({ id, conversationId, projectId })),
       seeded.metadata.sessions.map(({ id, conversationId, projectId }) => ({ id, conversationId, projectId })));
@@ -575,10 +617,14 @@ export async function prepareUpdateAcceptance({ baseApp, directory, automaticChe
     }, seeded.revised);
     assert.equal(await editor.inputValue(), seeded.revised);
     assert.deepEqual(await queue.getByRole("listitem").evaluateAll(rows => rows.map(row => row.dataset.queueId)), seeded.ids);
-    const saved = await waitForPersistedDraft(page, { projectId: seeded.projects[0].id, sessionId: seeded.sessions[0].id,
-      text: seeded.draft, revised: seeded.revised });
+    const projectId = seeded.projects[0].id;
+    const sessionId = seeded.sessions[0].id;
+    const saved = await waitForPersistedDraft(page, { projectId, sessionId,
+      text: seeded.draft, revised: seeded.revised, attachment: Boolean(seeded.attachmentsKey) });
     assert.equal(saved.text, seeded.draft);
     assert.equal(saved.queueEdit.text, seeded.revised);
+    if (seeded.attachmentsKey) await verifyDraftImage(page, { projectId, sessionId, attachmentsKey: saved.attachmentsKey });
+    if (seeded.unsent) await waitForPersistedDraft(page, seeded.unsent);
     await page.getByText(`${seeded.marker}: current run finished.`, { exact: true }).waitFor();
     await page.locator(".run-clock[data-ended-at]").waitFor();
     assert.equal(provider.requests.length, seeded.modelRequests, "Reopening executed held queued messages.");
@@ -589,6 +635,17 @@ export async function prepareUpdateAcceptance({ baseApp, directory, automaticChe
     assert.equal(final.metadata.conversationIntegrity, "ok");
     record("acceptance-passed", { version: final.version, projectId: seeded.projects[0].id, sessionId: seeded.sessions[0].id });
     return final;
+  }
+
+  async function verifyProfileUpgrade() {
+    assert.ok(previousApp, "Pass the previous release bundle to seed the upgrade profile.");
+    await launchAndSeed();
+    await app.close();
+    assert.deepEqual(ownProcesses(executable), [], "Close the previous version before opening the profile with the update.");
+    await rename(installed, join(run, "Pideck Previous Verification.app"));
+    await rename(candidate, installed);
+    asar.uncache(join(installed, "Contents", "Resources", "app.asar"));
+    return reopenAndVerify({ nativeInstallation: false });
   }
 
   async function close({ quit = false, removeProfile = false } = {}) {
@@ -609,7 +666,7 @@ export async function prepareUpdateAcceptance({ baseApp, directory, automaticChe
     record("harness-closed", { removeProfile, remainingAppPids: ownProcesses(executable) });
   }
 
-  return { ...publicState(), launchAndSeed, verifyMenu, verifyStartupCheck, reopenAndVerify, inspectInstallation, capture, setFeedMode, close,
+  return { ...publicState(), launchAndSeed, verifyMenu, verifyStartupCheck, verifyProfileUpgrade, reopenAndVerify, inspectInstallation, capture, setFeedMode, close,
     get app() { return app; }, get page() { return page; } };
 }
 
@@ -619,6 +676,7 @@ export async function prepareUpdateAcceptance({ baseApp, directory, automaticChe
 export async function verifyInstalledUpdate(readinessPath) {
   const state = JSON.parse(await readFile(readinessPath, "utf8"));
   const { name, identity, installed, executable, profile, seeded, run } = state;
+  const versions = state.versions ?? fixtureVersions;
   assert.match(name, /^pideck-update-verification-[0-9a-f-]{36}$/);
   assert.equal(identity, "works.pideck.update-verification." + name.slice("pideck-update-verification-".length));
   assert.equal(profile, join(homedir(), "Library", "Application Support", name));
@@ -662,8 +720,12 @@ export async function verifyInstalledUpdate(readinessPath) {
     }, seeded.revised);
     const queueIds = await queue.getByRole("listitem").evaluateAll(rows => rows.map(row => row.dataset.queueId));
     assert.deepEqual(queueIds, seeded.ids);
-    const draft = await waitForPersistedDraft(page, { projectId: seeded.projects[0].id, sessionId: seeded.sessions[0].id,
-      text: seeded.draft, revised: seeded.revised });
+    const projectId = seeded.projects[0].id;
+    const sessionId = seeded.sessions[0].id;
+    const draft = await waitForPersistedDraft(page, { projectId, sessionId,
+      text: seeded.draft, revised: seeded.revised, attachment: Boolean(seeded.attachmentsKey) });
+    if (seeded.attachmentsKey) await verifyDraftImage(page, { projectId, sessionId, attachmentsKey: draft.attachmentsKey });
+    if (seeded.unsent) await waitForPersistedDraft(page, seeded.unsent);
     const workspace = await page.evaluate(() => JSON.parse(localStorage.getItem("pideck.workspace.v1")));
     assert.equal(draft.text, seeded.draft);
     assert.equal(draft.queueEdit.text, seeded.revised);
@@ -691,7 +753,7 @@ export async function verifyInstalledUpdate(readinessPath) {
     }
     assert.deepEqual(provider.failures, []);
     assert.equal(provider.requests.length, 0, "Reopening submitted held queued messages or an unsent draft.");
-    result = { status: "passed", actual, projects, sessions, queueIds, restored, lifecycle, screenshots,
+    result = { status: "passed", actual, projects, sessions, queueIds, restored: { draft, workspace }, lifecycle, screenshots,
       postUpdateModelRequests: provider.requests.length, offlineMetadata: before, liveMetadata: readMetadata(profile) };
     await writeFile(join(run, "post-update-verification.json"), json(result));
   } finally {
@@ -707,18 +769,20 @@ export async function verifyInstalledUpdate(readinessPath) {
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const [mode, baseApp] = process.argv.slice(2);
+  const [mode, baseApp, previousApp] = process.argv.slice(2);
   if (mode === "verify" && baseApp) {
     const result = await verifyInstalledUpdate(resolve(baseApp));
     console.log(json({ status: result.status, version: result.actual.version, screenshots: result.screenshots }));
     process.exit(0);
   }
-  assert.ok(["prepare", "launch", "menu", "startup"].includes(mode) && baseApp,
-    "Usage: node scripts/smoke-updates.mjs prepare|launch|menu|startup /absolute/path/Pideck.app\n       node scripts/smoke-updates.mjs verify /absolute/path/readiness.json\nprepare serves signed fixtures without starting an app; launch also seeds an isolated project and held queue. menu verifies the native menu and its window; startup verifies background checks against the signed local feed.");
-  const harness = await prepareUpdateAcceptance({ baseApp: resolve(baseApp), automaticChecks: mode === "startup" });
-  if (mode === "menu" || mode === "startup") {
+  assert.ok(["prepare", "launch", "menu", "startup", "profile"].includes(mode) && baseApp && (mode !== "profile" || previousApp),
+    "Usage: node scripts/smoke-updates.mjs prepare|launch|menu|startup /absolute/path/Pideck.app\n       node scripts/smoke-updates.mjs profile /absolute/path/new/Pideck.app /absolute/path/previous/Pideck.app\n       node scripts/smoke-updates.mjs verify /absolute/path/readiness.json\nprofile opens the new bundle with a disposable profile seeded by the previous release.");
+  const harness = await prepareUpdateAcceptance({ baseApp: resolve(baseApp), previousApp: previousApp && resolve(previousApp),
+    automaticChecks: mode === "startup" });
+  if (mode === "menu" || mode === "startup" || mode === "profile") {
     try {
       if (mode === "startup") await harness.verifyStartupCheck();
+      else if (mode === "profile") await harness.verifyProfileUpgrade();
       else await harness.verifyMenu();
     } finally {
       await harness.close({ quit: true, removeProfile: true });

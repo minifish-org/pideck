@@ -33,7 +33,12 @@ test('distribution checks distinguish saved secrets and browser state from crede
   assert.ok(distributionPathIssues([{ path: 'app.asar/.env', directory: true }]).length > 0);
 });
 
-test('electron-builder excludes provider credential files placed under dist', async () => {
+test('distribution checks reject a stale terminal bundle or launcher', () => {
+  const paths = ['app.asar/dist/tui', 'app.asar/dist/tui/index.js', 'bin/pideck'];
+  assert.deepEqual(distributionPathIssues(paths.map(path => ({ path }))).map(issue => issue.path), paths);
+});
+
+test('electron-builder excludes stale terminal output and provider credential files placed under dist', async () => {
   const { FileMatcher } = await import('app-builder-lib/internal');
   const { build } = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'));
   const directory = await mkdtemp(join(tmpdir(), 'pideck-package-filter-'));
@@ -41,6 +46,8 @@ test('electron-builder excludes provider credential files placed under dist', as
   try {
     for (const [path, included] of [
       ['dist/main/index.js', true],
+      ['dist/tui/index.js', false],
+      ['dist/tui/index.js.map', false],
       ['dist/provider-credentials.json', false],
       ['dist/local-profile/provider-credentials.json.00000000-0000-4000-8000-000000000000.tmp', false],
       ['dist/local-profile/provider-credentials', false],

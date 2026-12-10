@@ -128,7 +128,7 @@ button:not(:disabled), summary, select { cursor: pointer; }
 }
 
 .app {
-  --nav-width: clamp(var(--nav-default-width, 208px), 19vw, 240px);
+  --nav-width: clamp(208px, 19vw, 240px);
   --docked-width: 0px;
   --tools-width: clamp(380px, calc((100vw - var(--docked-width)) * .46), 760px);
   --drawer-width: min(276px, calc(100% - 100px));

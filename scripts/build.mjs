@@ -32,20 +32,6 @@ const builds = [
   }),
 ];
 
-const supportsTerminal = Number(process.versions.node.split(".")[0]) >= 24;
-if (supportsTerminal) {
-  builds.push(build({
-    entryPoints: ["src/tui/index.ts"],
-    outfile: "dist/tui/index.js",
-    platform: "node",
-    format: "esm",
-    packages: "external",
-    bundle: true,
-    target: "node24",
-    sourcemap: true,
-  }));
-}
-
 await Promise.all(builds);
 
 await prepareLicenses();

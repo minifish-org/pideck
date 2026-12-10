@@ -75,16 +75,11 @@ function presentSession(row: SessionRow): Session {
 export class Metadata {
   private readonly db: DatabaseSync;
 
-  constructor(path: string, exclusive = false) {
+  constructor(path: string) {
     this.db = new DatabaseSync(path);
     try {
-      // The terminal and older desktop builds share this file. Hold an actual
-      // SQLite lock before opening Durable, including when the other owner
-      // predates the separate workspace lease.
-      if (exclusive) this.db.exec("PRAGMA locking_mode = EXCLUSIVE");
-      this.db.exec("PRAGMA journal_mode = WAL");
-      if (exclusive) this.db.exec("BEGIN EXCLUSIVE; COMMIT");
       this.db.exec(`
+        PRAGMA journal_mode = WAL;
         PRAGMA foreign_keys = ON;
         PRAGMA secure_delete = ON;
 
@@ -294,10 +289,9 @@ export class Metadata {
         if (previous?.written) continue;
         if (incoming.attachmentsKey) {
           const key = incoming.attachmentsKey;
-          const legacy = source === "terminal" ? `terminal:${key}` : key;
           this.db.prepare(`INSERT OR IGNORE INTO draft_images (projectId, draftId, key, images)
             SELECT projectId, draftId, ?, images FROM draft_images WHERE projectId = ? AND draftId = ? AND key = ?`)
-            .run(`shared:${key}`, projectId, draftId, legacy);
+            .run(`shared:${key}`, projectId, draftId, key);
         }
         const draft = previous?.draft ? mergeLegacyDrafts(previous.draft, incoming,
           this.mergeLegacyImages(scope, previous.draft.attachmentsKey, incoming.attachmentsKey)) : incoming;

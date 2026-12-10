@@ -119,10 +119,10 @@ test('image-only drafts, queue intents and model choices use typed host storage 
 
   const newModel = { ...original, model: 'openai/other', thinking: 'low' as const };
   writer.save(drafts(original), drafts(newModel), failed);
-  assert.equal((await loadStoredDrafts(api, 'terminal', {}))[projectId][sessionId].model, newModel.model);
+  assert.equal((await loadStoredDrafts(api, 'desktop', {}))[projectId][sessionId].model, newModel.model);
 
   writer.save(drafts(newModel), {}, failed);
-  assert.deepEqual(await loadStoredDrafts(api, 'terminal', {}), {}, 'cleared records do not rehydrate');
+  assert.deepEqual(await loadStoredDrafts(api, 'desktop', {}), {}, 'cleared records do not rehydrate');
 });
 
 test('an acknowledged send clears sent images independently of text typed while awaiting the reply', async () => {

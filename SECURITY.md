@@ -14,7 +14,7 @@ Include the Pideck version and build commit, operating system and architecture, 
 
 - The Electron renderer has sandboxing and context isolation. Privileged work goes through a validated preload interface to trusted main/host processes.
 - Agent tools and interactive terminals run with your account's permissions. Untrusted project content and model output can influence their actions; the renderer boundary does not confine those shell commands.
-- The trusted workspace host stores provider credentials in a local plaintext file shared by the desktop and terminal clients. On POSIX systems, it requires a regular file owned by the current user with mode `0600`. Ordinary chat, drafts, code in tool output, screenshots, and browser state also have no application-level encryption. See [Data and privacy](README.md#data-and-privacy) for locations and removal behavior.
+- The trusted workspace host stores provider credentials in a local plaintext file. On POSIX systems, it requires a regular file owned by the current user with mode `0600`. Ordinary chat, drafts, code in tool output, screenshots, and browser state also have no application-level encryption. See [Data and privacy](README.md#data-and-privacy) for locations and removal behavior.
 - Inference requests go to the selected model endpoint and may contain source code, images, and command output. That service's privacy and retention policies apply.
 - Browser automation uses isolated conversation profiles. Isolation from your normal browser profile does not make visited pages or saved browser state safe to publish.
 - Local macOS builds are ad-hoc signed and are not Apple-notarized releases. Do not disable operating-system security controls to run an unfamiliar build.

@@ -2,12 +2,8 @@ import { parsePatchFiles, type CodeViewLineSelection, type FileDiffMetadata } fr
 import { CodeView, FileDiff, Virtualizer, WorkerPoolContextProvider, type CodeViewHandle, type FileDiffOptions } from "@pierre/diffs/react";
 import DiffWorker from "@pierre/diffs/worker/worker.js?worker";
 import { ArrowLeft, ArrowUpRight } from "lucide-react";
-import { Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
-import type { ReactNode } from "react";
-import type { Project, ReviewFileContents } from "../shared/api";
-import { createReview, reviewError as message } from "../ui/review";
-import { fileDescription, fileStatus, reviewFiles, ReviewView } from "../ui/ReviewView";
-import type { UiNode } from "../ui/jsx-runtime";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { Project, ReviewFile, ReviewFileContents, ReviewPatch } from "../shared/api";
 import { Icon } from "./Icons";
 import { useAppearance } from "./appearance";
 import { diffContainsLine, fileLineCount } from "./review-target";
@@ -119,8 +115,7 @@ function PreviewContents({ path, contents, line, selectionVersion, reading, init
   const viewer = useRef<CodeViewHandle<undefined, undefined>>(null);
   const container = useRef<HTMLDivElement | null>(null);
   const shown = useRef(visible);
-  const readingPosition = useRef(initialPosition);
-  const resumedLocation = useRef(initialPosition !== undefined);
+  const readingPosition = useRef(line === undefined ? initialPosition : undefined);
   const restoring = useRef(false);
   const restoreFrame = useRef<number | undefined>(undefined);
   const scrollAppearance = useRef(appearance);
@@ -204,14 +199,18 @@ function PreviewContents({ path, contents, line, selectionVersion, reading, init
   const lineExists = line !== undefined && line <= lineCount;
   const [selectedLines, setSelectedLines] = useState<CodeViewLineSelection | null>(() => lineExists && line !== undefined
     ? { id: path, range: { start: line, end: line } } : null);
-  const lastLocation = useRef<{ line?: number; selectionVersion?: number; lineExists: boolean;
+  const lastLocation = useRef<{ line?: number; selectionVersion?: number; lineExists: boolean; hidden?: boolean;
     instance: ReturnType<CodeViewHandle<undefined, undefined>["getInstance"]> } | undefined>(undefined);
   useEffect(() => {
-    if (!visible || reading) return;
+    if (!visible) {
+      if (lastLocation.current) lastLocation.current.hidden = true;
+      return;
+    }
+    if (reading) return;
     const instance = viewer.current?.getInstance();
     if (!instance) return;
     const previous = lastLocation.current;
-    const sameLocation = previous ? previous.line === line && previous.selectionVersion === selectionVersion : resumedLocation.current;
+    const sameLocation = previous && previous.line === line && previous.selectionVersion === selectionVersion;
     if (previous?.instance === instance && previous.line === line
       && previous.selectionVersion === selectionVersion && previous.lineExists === lineExists) return;
     lastLocation.current = { line, selectionVersion, lineExists, instance };
@@ -219,8 +218,8 @@ function PreviewContents({ path, contents, line, selectionVersion, reading, init
       if (!sameLocation) setSelectedLines(null);
       return;
     }
-    if (!sameLocation) {
-      setSelectedLines({ id: path, range: { start: line, end: line } });
+    if (!sameLocation) setSelectedLines({ id: path, range: { start: line, end: line } });
+    if (!sameLocation || !previous.hidden) {
       resumeReading();
       viewer.current?.scrollTo({ type: "line", id: path, lineNumber: line, align: "center", behavior: "instant" });
     }
@@ -318,39 +317,57 @@ export function ReviewPanel(props: ReviewPanelProps) {
 
 function ProjectReview({ project, visible, overlay, onClose, selectedPath, selectedPatch, selectedLine, onSelectWorkingTreeFile,
   rememberedPath, onRememberPath, refreshVersion, selectionVersion }: ReviewPanelProps) {
-  const [review] = useState(() => createReview(window.pideck, project, {
-    selection: { path: selectedPath, patch: selectedPatch, line: selectedLine, version: selectionVersion },
-    rememberedPath, rememberPath: onRememberPath, onSelectFile: onSelectWorkingTreeFile,
-  }));
-  const state = useSyncExternalStore(review.subscribe, review.getState);
-  const { file, files, filter, patch, currentPath, currentResult, requestedGitPath, revision, list, path,
-    missingRequestedFile, readingDiff, showMessagePatch, messagePath, selection } = state;
+  const requestedPath = normalizePath(project.directory, selectedPath);
+  const showMessagePatch = Boolean(selectedPatch);
+  const requestedGitPath = showMessagePatch ? undefined : requestedPath;
+  const [path, setPath] = useState(requestedGitPath ?? rememberedPath);
+  const lastSelection = useRef({ requestedPath, selectedPatch, selectionVersion });
   const [layout, setLayout] = useState<DiffLayout>("auto");
   const [wide, setWide] = useState(false);
+  const [filter, setFilter] = useState("");
+  const [revision, setRevision] = useState(0);
+  const [refreshRequested, setRefreshRequested] = useState(false);
+  const [watchAttempt, setWatchAttempt] = useState(0);
+  const [watchError, setWatchError] = useState(false);
+  const [list, setList] = useState<{ files: ReviewFile[]; revision: number; error?: string }>();
+  const [result, setResult] = useState<{ revision: number; path: string; value?: ReviewPatch; error?: string }>();
   const [previewSelection, setPreviewSelection] = useState<{ path: string; selectionVersion?: number }>();
   const panel = useRef<HTMLElement>(null);
   const nav = useRef<HTMLElement>(null);
+  const watchReady = useRef(false);
   const scrollPositions = useRef(new Map<string, number>());
-  const previewPositions = useRef(new Map<string, { version?: number; position: PreviewPosition }>());
+  const previewPositions = useRef(new Map<string, PreviewPosition>());
   const lastRefreshVersion = useRef(refreshVersion);
   const style = layout === "auto" ? (wide ? "split" : "unified") : layout;
+  const files = list?.files ?? [];
+  const messagePath = requestedPath ?? "Edit patch";
+  const listReady = list?.revision === revision;
+  const selectedFile = files.find(candidate => candidate.path === path);
+  const missingRequestedFile = list && !list.error && !selectedFile && requestedGitPath !== undefined && requestedGitPath === path;
+  const file = showMessagePatch || missingRequestedFile ? undefined : selectedFile ?? files[0];
+  const currentPath = file?.path;
+  const currentResult = result?.path === currentPath ? result : undefined;
+  const patch = showMessagePatch ? selectedPatch : currentResult?.value?.patch;
   const parsed = usePatch(patch);
+  const loading = !listReady || Boolean(currentPath && !list?.error
+    && (result?.path !== currentPath || result.revision !== revision));
   const previewPath = requestedGitPath && requestedGitPath === path
-    && ((previewSelection?.path === requestedGitPath && previewSelection.selectionVersion === selection.version)
-      || list?.error || missingRequestedFile || (selection.line !== undefined && currentResult
-      && !diffContainsLine(parsed, selection.line))) ? requestedGitPath : undefined;
-  const view = reviewFiles(state, previewPath);
-  const diffKey = showMessagePatch ? `chat-${selection.version}-${view.displayed}` : `git-${view.displayed}`;
+    && ((previewSelection?.path === requestedGitPath && previewSelection.selectionVersion === selectionVersion)
+      || list?.error || missingRequestedFile || (selectedLine !== undefined && currentResult
+      && !diffContainsLine(parsed, selectedLine))) ? requestedGitPath : undefined;
+  const query = filter.trim().toLocaleLowerCase();
+  const visibleFiles = files.filter(candidate => !query || candidate.path.toLocaleLowerCase().includes(query));
+  const fileTabStop = visibleFiles.find(candidate => candidate.path === currentPath) ?? visibleFiles[0];
+  const displayedPath = previewPath ?? (showMessagePatch ? messagePath : currentPath ?? (missingRequestedFile ? requestedGitPath : undefined));
+  const diffKey = showMessagePatch ? `chat-${selectionVersion}-${displayedPath}` : `git-${displayedPath}`;
   const scrollKey = previewPath ? `file-${previewPath}` : diffKey;
-  const savedPreview = previewPositions.current.get(scrollKey);
-  const rememberPreviewScroll = useCallback((position: PreviewPosition) => {
-    previewPositions.current.set(scrollKey, { version: selection.version, position });
-  }, [scrollKey, selection.version]);
+  const refresh = useCallback(() => setRefreshRequested(true), []);
+  const rememberPreviewScroll = useCallback((position: PreviewPosition) => previewPositions.current.set(scrollKey, position), [scrollKey]);
 
   useEffect(() => {
-    if (previewPath) setPreviewSelection(current => current?.path === previewPath && current.selectionVersion === selection.version
-      ? current : { path: previewPath, selectionVersion: selection.version });
-  }, [previewPath, selection.version]);
+    if (previewPath) setPreviewSelection(current => current?.path === previewPath && current.selectionVersion === selectionVersion
+      ? current : { path: previewPath, selectionVersion });
+  }, [previewPath, selectionVersion]);
 
   useLayoutEffect(() => {
     const element = panel.current;
@@ -366,32 +383,69 @@ function ProjectReview({ project, visible, overlay, onClose, selectedPath, selec
 
   useLayoutEffect(() => {
     const saved = scrollPositions.current.get(scrollKey);
-    if (saved === undefined || !visible || previewPath) return;
+    if (saved === undefined) return;
+    if (!visible || previewPath) return;
     const scroller = panel.current?.querySelector<HTMLElement>(".workspace-review-scroll");
     if (scroller) scroller.scrollTop = saved;
   }, [previewPath, scrollKey, visible]);
 
   useEffect(() => {
-    review.setSelection({ path: selectedPath, patch: selectedPatch, line: selectedLine, version: selectionVersion }, rememberedPath);
-  }, [review, rememberedPath, selectedPath, selectedPatch, selectedLine, selectionVersion]);
+    const last = lastSelection.current;
+    if (last.requestedPath === requestedPath && last.selectedPatch === selectedPatch && last.selectionVersion === selectionVersion) return;
+    lastSelection.current = { requestedPath, selectedPatch, selectionVersion };
+    setPath(requestedGitPath ?? rememberedPath);
+    setFilter("");
+  }, [rememberedPath, requestedGitPath, requestedPath, selectedPatch, selectionVersion]);
 
   useEffect(() => {
     if (lastRefreshVersion.current === refreshVersion) return;
     lastRefreshVersion.current = refreshVersion;
     if (!visible) return;
-    const timer = window.setTimeout(review.refresh, 140);
+    const timer = window.setTimeout(refresh, 140);
     return () => window.clearTimeout(timer);
-  }, [review, refreshVersion, visible]);
+  }, [refresh, refreshVersion, visible]);
 
   useEffect(() => {
     if (!visible) return;
-    window.addEventListener("focus", review.refresh);
-    review.open();
-    return () => {
-      review.close();
-      window.removeEventListener("focus", review.refresh);
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, [refresh, visible]);
+
+  useEffect(() => {
+    if (!visible) return;
+    const api = window.pideck;
+    const scope = { projectId: project.id, subscriptionId: crypto.randomUUID() };
+    let active = true;
+    const started = () => {
+      if (!active) return;
+      watchReady.current = true;
+      setRefreshRequested(false);
+      setRevision(value => value + 1);
     };
-  }, [review, visible]);
+    const failed = () => {
+      if (active) setWatchError(true);
+    };
+    setWatchError(false);
+    const unsubscribe = api.onEvent(event => {
+      if (event.type === "host:restart" || event.type === "host:resume") setWatchAttempt(attempt => attempt + 1);
+      if (event.type === "host:disconnected") failed();
+      if ((event.type === "review:changed" || event.type === "review:watch-error")
+        && event.subscriptionId === scope.subscriptionId && event.projectId === scope.projectId) {
+        if (event.type === "review:changed") refresh();
+        else failed();
+      }
+    });
+    void api.invoke("review:watch", scope).then(started, () => {
+      failed();
+      started();
+    });
+    return () => {
+      active = false;
+      watchReady.current = false;
+      unsubscribe();
+      void api.invoke("review:unwatch", scope).catch(() => {});
+    };
+  }, [project.id, refresh, visible, watchAttempt]);
 
   useEffect(() => {
     if (visible && (overlay || selectionVersion !== undefined) && !panel.current?.contains(document.activeElement)) {
@@ -399,17 +453,57 @@ function ProjectReview({ project, visible, overlay, onClose, selectedPath, selec
     }
   }, [overlay, selectionVersion, visible]);
 
+  useEffect(() => {
+    if (!visible || !watchReady.current) return;
+    let active = true;
+    void window.pideck.invoke("review:list", { projectId: project.id }).then(
+      next => { if (active) setList({ files: next, revision }); },
+      cause => { if (active) setList(previous => ({ files: previous?.files ?? [], revision, error: message(cause) })); },
+    );
+    return () => { active = false; };
+  }, [project.id, revision, visible]);
+
+  useEffect(() => {
+    if (!listReady || !list || list.error) return;
+    setPath(current => current !== undefined && current !== requestedGitPath
+      && !list.files.some(candidate => candidate.path === current) ? undefined : current);
+  }, [list, listReady, requestedGitPath]);
+
+  useEffect(() => {
+    if (listReady && !list?.error && !showMessagePatch && !missingRequestedFile) onRememberPath?.(currentPath);
+  }, [currentPath, list?.error, listReady, missingRequestedFile, onRememberPath, showMessagePatch]);
+
+  useEffect(() => {
+    if (!visible || !watchReady.current || !listReady || !currentPath || list?.error) return;
+    let active = true;
+    const timer = window.setTimeout(() => {
+      void window.pideck.invoke("review:patch", { projectId: project.id, path: currentPath }).then(
+        value => { if (active) setResult({ revision, path: currentPath, value }); },
+        cause => { if (active) setResult({ revision, path: currentPath, error: message(cause) }); },
+      );
+    }, 70);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [project.id, currentPath, listReady, list?.error, revision, visible]);
+
+  const readingDiff = loading && currentPath !== undefined && !currentResult;
+  useEffect(() => {
+    if (!visible || !watchReady.current || loading || !refreshRequested) return;
+    // Finish the current snapshot before reading again after another filesystem event.
+    setRefreshRequested(false);
+    setRevision(value => value + 1);
+  }, [loading, refreshRequested, visible]);
+
   function retryReview() {
     panel.current?.focus({ preventScroll: true });
-    review.retry();
+    if (watchError) setWatchAttempt(attempt => attempt + 1);
+    else refresh();
   }
 
-  function selectFile(next: string) {
-    if (showMessagePatch && files.length === 1) panel.current?.focus({ preventScroll: true });
-    setPreviewSelection(undefined);
-    review.selectFile(next);
-  }
-
+  const showFileList = files.length > 1 || (files.length > 0 && (showMessagePatch || missingRequestedFile)) || Boolean(filter);
+  const showSelectionInList = showFileList && visibleFiles.some(candidate => candidate.path === currentPath);
   const layoutControl = !previewPath && parsed.some(item => item.hunks.length > 0) && <div className="workspace-layout">
     <select aria-label="Diff layout" title="Diff layout" value={layout}
       onChange={event => setLayout(event.target.value as DiffLayout)}>
@@ -419,85 +513,6 @@ function ProjectReview({ project, visible, overlay, onClose, selectedPath, selec
     </select>
     <Icon name="down" width={12} height={12} />
   </div>;
-  const changeCount = previewPath ? <ReadOnlyFile /> : <ChangeCount files={parsed} />;
-  function renderReview(node: UiNode): ReactNode {
-    if (node.kind === "column" || node.kind === "row") {
-      const children = node.props.children.map((child, index) =>
-        <Fragment key={child.key ?? index}>{renderReview(child)}</Fragment>);
-      switch (node.props.review) {
-        case "title": return <header className="workspace-panel-header">
-          {children}{view.selected && <>{changeCount}{layoutControl}</>}
-        </header>;
-        case "issue": return <div className="workspace-empty workspace-review-issue">{children}</div>;
-        case "files": return <nav className="workspace-file-list" aria-label="Changed files" ref={nav} onKeyDown={event => {
-          if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
-          const items = Array.from(event.currentTarget.querySelectorAll("button"));
-          const index = items.findIndex(item => item === document.activeElement);
-          const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
-            : Math.min(items.length - 1, Math.max(0, index + (event.key === "ArrowDown" ? 1 : -1)));
-          event.preventDefault();
-          items[next]?.focus();
-          items[next]?.click();
-        }}>{children}</nav>;
-        case "selection": return <div className="workspace-diff-header">{children}{changeCount}{layoutControl}</div>;
-        case "document": return previewPath || patch ? children
-          : !list?.error && <div className="workspace-review-scroll">{children}</div>;
-        default: return children;
-      }
-    }
-    if (node.kind === "button") {
-      const { review: action, label, onPress, selected } = node.props;
-      if (action?.action === "close") return <button type="button" className="workspace-icon-button workspace-back" onClick={onPress}
-        aria-label={label} title="Back to chat (Esc)"><ArrowLeft size={17} aria-hidden="true" /></button>;
-      if (action?.action === "file") {
-        const label = fileDescription(action.file);
-        return <button key={node.key} type="button" title={label} aria-label={label}
-          tabIndex={action.tabStop ? 0 : -1} aria-current={selected ? "true" : undefined} onClick={onPress}>
-          <Icon name="file" className="workspace-file-icon" />
-          <FileLabel path={action.file.path} />
-          <FileStatus status={action.file.status} />
-        </button>;
-      }
-      return <button type="button" className="workspace-action" onClick={onPress}>{label}</button>;
-    }
-    if (node.kind === "input") return <div className="workspace-file-filter">
-      <input type="search" value={node.props.value} placeholder={node.props.placeholder} aria-label={node.props.label}
-        onChange={event => node.props.onChange(event.target.value)} onKeyDown={event => {
-          if (event.key === "ArrowDown") {
-            event.preventDefault();
-            nav.current?.querySelector<HTMLButtonElement>('button[tabindex="0"]')?.focus();
-          }
-        }} />
-    </div>;
-    if (node.kind !== "text") return null;
-    const value = node.props.children;
-    switch (node.props.review) {
-      case "counts": case "chat": return <span className="workspace-panel-meta">{value}</span>;
-      case "loading": return <p className="workspace-empty" role="status">{value}</p>;
-      case "error": return <span role="alert">{value}</span>;
-      case "empty": return <p className="workspace-empty">{value}</p>;
-      case "filtered": return <p className="workspace-filter-empty">{value}</p>;
-      case "diff-state": return <p className="workspace-empty" role={readingDiff ? "status" : undefined}>{value}</p>;
-      case "path": return <h3 title={showMessagePatch ? `Patch from chat for ${messagePath}` : file ? fileDescription(file) : value}
-        aria-description={file ? fileStatus(file.status) : undefined}>
-        <Icon name="file" className="workspace-file-icon" />
-        <FileLabel path={value} />
-        {file && !view.show && <FileStatus status={file.status} />}
-      </h3>;
-      case "preview": return previewPath && <FilePreview key={previewPath} projectId={project.id} path={previewPath} line={selection.line}
-        selectionVersion={selection.version} revision={revision} visible={visible}
-        initialPosition={savedPreview?.version === selection.version ? savedPreview?.position : undefined} onScrollPosition={rememberPreviewScroll} />;
-      case "patch": return <WorkerPoolContextProvider poolOptions={workerOptions} highlighterOptions={highlighterOptions}>
-        {selection.line && currentPath === requestedGitPath && parsed.length > 0
-          ? <LinkedPatchView key={diffKey} files={parsed} style={style} line={selection.line} selectionVersion={selection.version} />
-          : <Virtualizer key={diffKey} className="workspace-review-scroll">
-            <PatchView patch={value} files={parsed} style={style} wrap />
-          </Virtualizer>}
-      </WorkerPoolContextProvider>;
-      default: return <h2>{value}</h2>;
-    }
-  }
-
   return <aside className="workspace-review" id="review-panel" ref={panel} tabIndex={-1} aria-label="Review changes"
     hidden={!visible} data-overlay={overlay || undefined} onScrollCapture={event => {
       if (visible && !previewPath && event.target instanceof HTMLElement && event.target.classList.contains("workspace-review-scroll")) {
@@ -507,10 +522,89 @@ function ProjectReview({ project, visible, overlay, onClose, selectedPath, selec
     if (event.key !== "Escape") return;
     event.preventDefault();
     event.stopPropagation();
-    if (event.target instanceof HTMLInputElement && filter) review.setFilter("");
+    if (event.target instanceof HTMLInputElement && filter) setFilter("");
     else onClose();
   }}>
-    {renderReview(ReviewView({ state, review, previewPath, onClose: overlay ? onClose : undefined, retry: retryReview, selectFile }))}
+    <header className="workspace-panel-header">
+      {overlay && <button type="button" className="workspace-icon-button workspace-back" onClick={onClose}
+        aria-label="Back to chat" title="Back to chat (Esc)"><ArrowLeft size={17} aria-hidden="true" /></button>}
+      <h2>Changes</h2>
+      {files.length > 0 && <span className="workspace-panel-meta">{files.length} {files.length === 1 ? "file" : "files"}</span>}
+      {showSelectionInList && (previewPath ? <ReadOnlyFile /> : <><ChangeCount files={parsed} />{layoutControl}</>)}
+    </header>
+    {!list && !showMessagePatch ? <p className="workspace-empty" role="status">Reading changes…</p>
+      : <>
+        {!previewPath && (list?.error || (watchError && !currentResult?.error)) && <ReviewIssue
+          message={list?.error ?? "Automatic updates are unavailable."} onRetry={retryReview} />}
+        {showFileList && (files.length > 7 || filter) && <div className="workspace-file-filter">
+          <input type="search" value={filter} placeholder="Filter changed files…" aria-label="Filter changed files"
+            onChange={event => setFilter(event.target.value)} onKeyDown={event => {
+              if (event.key === "ArrowDown") {
+                event.preventDefault();
+                nav.current?.querySelector<HTMLButtonElement>('button[tabindex="0"]')?.focus();
+              }
+            }} />
+        </div>}
+        {showFileList && <nav className="workspace-file-list" aria-label="Changed files" ref={nav} onKeyDown={event => {
+          if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return;
+          const items = Array.from(event.currentTarget.querySelectorAll("button"));
+          const index = items.findIndex(item => item === document.activeElement);
+          const next = event.key === "Home" ? 0 : event.key === "End" ? items.length - 1
+            : Math.min(items.length - 1, Math.max(0, index + (event.key === "ArrowDown" ? 1 : -1)));
+          event.preventDefault();
+          items[next]?.focus();
+          items[next]?.click();
+        }}>
+          {visibleFiles.map(candidate => {
+            const selected = candidate.path === currentPath;
+            const label = fileDescription(candidate);
+            return <button key={candidate.path} type="button" title={label} aria-label={label}
+              tabIndex={candidate === fileTabStop ? 0 : -1}
+              aria-current={selected ? "true" : undefined} onClick={() => {
+                if (showMessagePatch) {
+                  if (files.length === 1) panel.current?.focus({ preventScroll: true });
+                }
+                setPreviewSelection(undefined);
+                onSelectWorkingTreeFile(candidate.path);
+                setPath(candidate.path);
+              }}>
+              <Icon name="file" className="workspace-file-icon" />
+              <FileLabel path={candidate.path} />
+              <FileStatus status={candidate.status} />
+            </button>;
+          })}
+          {query && visibleFiles.length === 0 && <p className="workspace-filter-empty">No matching paths.</p>}
+        </nav>}
+        {displayedPath ? <>
+          {!showSelectionInList && <div className="workspace-diff-header">
+            <h3 title={showMessagePatch ? `Patch from chat for ${messagePath}` : file ? fileDescription(file) : displayedPath}
+              aria-description={file ? fileStatus(file.status) : undefined}>
+              <Icon name="file" className="workspace-file-icon" />
+              <FileLabel path={displayedPath} />
+              {file && !showFileList && <FileStatus status={file.status} />}
+            </h3>
+            {showMessagePatch && <span className="workspace-panel-meta">From chat</span>}
+            {previewPath ? <ReadOnlyFile />
+              : <ChangeCount files={parsed} />}
+            {layoutControl}
+          </div>}
+          {previewPath ? <FilePreview key={previewPath} projectId={project.id} path={previewPath} line={selectedLine}
+            selectionVersion={selectionVersion} revision={revision} visible={visible}
+            initialPosition={previewPositions.current.get(scrollKey)} onScrollPosition={rememberPreviewScroll} />
+            : patch ? <WorkerPoolContextProvider poolOptions={workerOptions} highlighterOptions={highlighterOptions}>
+            {selectedLine && currentPath === requestedGitPath && parsed.length > 0
+              ? <LinkedPatchView key={diffKey} files={parsed} style={style} line={selectedLine} selectionVersion={selectionVersion} />
+              : <Virtualizer key={diffKey} className="workspace-review-scroll">
+              <PatchView patch={patch} files={parsed} style={style} wrap />
+            </Virtualizer>}
+          </WorkerPoolContextProvider> : !list?.error && <div className="workspace-review-scroll">
+            {currentResult?.error ? <ReviewIssue message={currentResult.error} onRetry={retryReview} />
+              : <p className="workspace-empty" role={readingDiff ? "status" : undefined}>
+                {readingDiff ? "Reading diff…" : currentResult?.value?.reason ?? "This file has no current Git changes."}
+              </p>}
+          </div>}
+        </> : !list?.error && <p className="workspace-empty">No Git changes in this project.</p>}
+      </>}
   </aside>;
 }
 
@@ -526,4 +620,32 @@ function FileLabel({ path }: { path: string }) {
     <span className="workspace-file-name">{path.slice(slash + 1)}</span>
     {folder && <span className="workspace-file-detail">{folder}</span>}
   </span>;
+}
+
+function normalizePath(directory: string, path: string | undefined): string | undefined {
+  if (!path) return undefined;
+  const windows = window.pideck.platform === "win32";
+  const format = (value: string) => windows ? value.replaceAll("\\", "/") : value;
+  const root = format(directory).replace(/\/$/, "") + "/";
+  const value = format(path);
+  const scoped = (windows ? value.toLowerCase().startsWith(root.toLowerCase()) : value.startsWith(root))
+    ? value.slice(root.length) : value;
+  return scoped.replace(/^(?:\.\/)+/, "");
+}
+
+function fileDescription({ path, oldPath, status }: ReviewFile) {
+  return `${oldPath ? `${oldPath} → ` : ""}${path} · ${fileStatus(status)}`;
+}
+
+function fileStatus(status: string) {
+  if (status === "??") return "Untracked";
+  if (/U|AA|DD/.test(status)) return "Merge conflict";
+  const [index, worktree] = status;
+  const labels: Record<string, string> = { A: "Added", M: "Modified", D: "Deleted", R: "Renamed", C: "Copied", T: "Type changed", "?": "Untracked" };
+  return [labels[index] && `Staged ${labels[index].toLowerCase()}`,
+    labels[worktree] && `Working tree ${labels[worktree].toLowerCase()}`].filter(Boolean).join(" · ");
+}
+
+function message(cause: unknown) {
+  return cause instanceof Error ? cause.message : "Unable to load the project's changes.";
 }

@@ -1,22 +1,38 @@
 import { useLayoutEffect, useRef, useState, type DragEvent } from 'react';
 import type { ChatView, QueueUpdate, Selection } from '../shared/api';
-import type { UiNode } from '../ui/jsx-runtime';
-import { queueDrop, QueuedMessagesView, runQueueUpdate, type QueueDrop, type QueueUpdateState } from '../ui/QueuedMessagesView';
+import { readableError } from './conversation';
 import { Icon } from './Icons';
 
-function QueueActions({ nodes }: { nodes: UiNode[] }) {
+type Item = NonNullable<ChatView['queued']>[number];
+type Move = Extract<QueueUpdate, { action: 'move' }>;
+type Drop = Pick<Move, 'targetId' | 'position'>;
+
+function QueueActions({ item, canSteer, mutable, blocked, onEdit, onUpdate }: {
+  item: Item;
+  canSteer: boolean;
+  mutable: boolean;
+  blocked: boolean;
+  onEdit: () => void;
+  onUpdate: (update: QueueUpdate) => void;
+}) {
+  function update(change: QueueUpdate) {
+    if (!blocked) onUpdate(change);
+  }
+
   return <div className="queue-actions" role="group" aria-label="Queued message actions">
-    {nodes.map(node => {
-      if (node.kind !== 'button') return null;
-      const { queue, label, disabled, onPress } = node.props;
-      if (!queue || queue.kind === 'move' || queue.kind === 'dismiss') return null;
-      const { kind } = queue;
-      return <button key={kind} className={`icon-button queue-action-${kind === 'remove' ? 'delete' : kind}`} type="button"
-        aria-label={label} title={queue.title ?? label} aria-disabled={disabled || undefined}
-        onClick={() => { if (!disabled) onPress(); }}>
-        {kind === 'steer' ? 'Steer' : <Icon name={kind === 'edit' ? 'edit' : 'trash'} />}
-      </button>;
-    })}
+    {mutable && canSteer && item.delivery === 'follow-up' && <button className="icon-button queue-action-steer" type="button"
+      aria-label="Steer current run" title="Steer current run" aria-disabled={blocked || undefined}
+      onClick={() => update({ action: 'steer' })}>Steer</button>}
+    <button className="icon-button queue-action-edit" type="button"
+      aria-label="Edit message" title={item.editing ? 'Continue editing' : 'Edit message'} aria-disabled={blocked || undefined}
+      onClick={() => { if (!blocked) onEdit(); }}>
+      <Icon name="edit" />
+    </button>
+    {mutable && <button className="icon-button queue-action-delete" type="button"
+      aria-label="Delete message" title="Delete message" aria-disabled={blocked || undefined}
+      onClick={() => update({ action: 'remove' })}>
+      <Icon name="trash" />
+    </button>}
   </div>;
 }
 
@@ -29,25 +45,17 @@ export function QueuedMessages({ selection, items = [], canSteer, enabled, editi
   onEdit: (id: number) => void;
   onFocusComposer: () => void;
 }) {
-  const queue = useRef<QueueUpdateState>({});
-  const [, redraw] = useState(0);
-  const [drag, setDrag] = useState<{ id: number; over?: QueueDrop }>();
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<string>();
+  const [drag, setDrag] = useState<{ id: number; over?: Drop }>();
   const dragSource = useRef<number | undefined>(undefined);
+  const busy = useRef(false);
   const list = useRef<HTMLOListElement>(null);
-  const restore = useRef<{ id: number; removed?: number; steered?: true; move?: QueueDrop } | undefined>(undefined);
-  const publish = () => redraw(value => value + 1);
-  const tree = QueuedMessagesView({
-    items, canSteer, enabled, editingId, state: queue.current, onUpdate: update,
-    onEdit: id => { if (enabled && !queue.current.pending) onEdit(id); },
-    onDismiss: () => { queue.current.error = undefined; publish(); },
-  });
-  const content = tree.kind === 'column' ? tree.props.children : [];
-  const rows = content.flatMap(node => node.kind === 'column' && node.props.queue?.area === 'item'
-    ? [{ node, region: node.props.queue }] : []);
-  const ordered = rows.map(({ region }) => region.item);
-  const canReorder = rows.some(({ region }) => region.draggable);
-  const heading = content.find(node => node.kind === 'row' && node.props.queue?.area === 'heading');
-  const notice = content.find(node => node.kind === 'row' && node.props.queue?.area === 'error');
+  const restore = useRef<{ id: number; removed?: number; steered?: true; move?: Drop } | undefined>(undefined);
+  // A steer enters the current run at its next boundary. Follow-ups wait for the run's end.
+  const ordered = items.toSorted((left, right) => Number(right.delivery === 'steer') - Number(left.delivery === 'steer'));
+  const heldId = editingId ?? items.find(item => item.editing)?.id;
+  const canReorder = enabled && !pending && heldId === undefined;
 
   function clearDrag() {
     dragSource.current = undefined;
@@ -79,40 +87,107 @@ export function QueuedMessages({ selection, items = [], canSteer, enabled, editi
     }
   }, [canSteer, editingId, items, onFocusComposer]);
 
-  async function update(id: number, change: QueueUpdate) {
-    if (!enabled || queue.current.pending) return;
-    if (change.action === 'steer') restore.current = { id, steered: true };
-    if (change.action === 'remove') {
-      const index = ordered.findIndex(item => item.id === id);
-      restore.current = { id: ordered[index + 1]?.id ?? ordered[index - 1]?.id ?? id, removed: id };
+  async function run<T>(action: () => Promise<T>, complete?: (result: T) => void) {
+    if (!enabled || busy.current) return;
+    busy.current = true;
+    setPending(true);
+    setError(undefined);
+    try {
+      const result = await action();
+      complete?.(result);
+    } catch (cause) {
+      setError(readableError(cause));
+    } finally {
+      busy.current = false;
+      setPending(false);
     }
-    await runQueueUpdate(queue.current, window.pideck, selection, id, change, publish);
-    if (queue.current.error && (restore.current?.removed === id || restore.current?.id === id)) restore.current = undefined;
   }
 
-  function dropAt(event: DragEvent<HTMLOListElement>): QueueDrop | undefined {
-    const source = dragSource.current;
-    if (!canReorder || queue.current.pending || source === undefined || !(event.target instanceof Element)) return;
+  function update(id: number, change: QueueUpdate, complete?: () => void) {
+    void run(async () => {
+      if (change.action === 'steer') restore.current = { id, steered: true };
+      if (change.action === 'remove') {
+        const index = ordered.findIndex((item) => item.id === id);
+        restore.current = { id: ordered[index + 1]?.id ?? ordered[index - 1]?.id ?? id, removed: id };
+      }
+      try {
+        await window.pideck.invoke('chat:queue-update', { ...selection, id, ...change });
+      } catch (cause) {
+        if (restore.current?.removed === id || restore.current?.id === id) restore.current = undefined;
+        throw cause;
+      }
+    }, complete);
+  }
+
+  function dropAt(event: DragEvent<HTMLOListElement>): Drop | undefined {
+    if (!canReorder || busy.current || !(event.target instanceof Element)) return;
+    const source = ordered.findIndex(({ id }) => id === dragSource.current);
+    if (source < 0) return;
     // A drop on the insertion line can land in the gap between rows.
     const row = event.target.closest('[data-queue-id]')
       ?? Array.from(event.currentTarget.children).find(child => event.clientY < child.getBoundingClientRect().bottom)
       ?? event.currentTarget.lastElementChild;
-    if (!row) return;
+    const target = ordered.findIndex(({ id }) => id === Number(row?.getAttribute('data-queue-id')));
+    if (!row || source === target || ordered[source].delivery !== ordered[target]?.delivery) return;
     const bounds = row.getBoundingClientRect();
     const before = event.clientY < bounds.top + bounds.height / 2;
-    return queueDrop(ordered, source, Number(row.getAttribute('data-queue-id')), before ? 'before' : 'after');
+    if (source === target + (before ? -1 : 1)) return;
+    return { targetId: ordered[target].id, position: before ? 'before' : 'after' };
   }
 
-  if (!rows.length && !notice) return null;
+  function startEdit(id: number) {
+    if (enabled && !busy.current) onEdit(id);
+  }
 
-  const headingText = heading?.kind === 'row' ? heading.props.children.filter(node => node.kind === 'text') : [];
-  const noticeBody = notice?.kind === 'row' ? notice.props.children.find(node => node.kind === 'column') : undefined;
-  const noticeText = noticeBody?.props.children.find(node => node.kind === 'text');
-  const dismiss = notice?.kind === 'row' ? notice.props.children.find(node => node.kind === 'button')?.props : undefined;
+  if (!ordered.length && !error) return null;
+
+  const rows = ordered.map((item, index) => {
+    const previous = ordered[index - 1]?.delivery === item.delivery ? ordered[index - 1] : undefined;
+    const following = ordered[index + 1]?.delivery === item.delivery ? ordered[index + 1] : undefined;
+    const hasPeers = Boolean(previous || following);
+    const editing = editingId === item.id;
+    const draggable = hasPeers && canReorder && !editing;
+    return <li key={item.id} data-queue-id={item.id} data-delivery={item.delivery}
+      data-dragging={drag?.id === item.id || undefined} data-drop={drag?.over?.targetId === item.id ? drag.over.position : undefined}>
+      {editing ? <div className="queued-edit-marker" role="status" aria-label="Editing queued message" title="Editing in the message box">
+        <Icon name="edit" width={13} height={13} /><span>Editing</span>
+      </div> : <div className="queued-row">
+        <div className="queued-message" draggable={draggable} tabIndex={hasPeers ? 0 : undefined}
+          title={draggable ? `${item.preview}\nDrag to reorder` : item.preview}
+          aria-keyshortcuts={hasPeers ? 'Alt+ArrowUp Alt+ArrowDown' : undefined}
+          onDragStart={(event) => {
+            if (event.target !== event.currentTarget) return;
+            if (!draggable || busy.current) { event.preventDefault(); return; }
+            event.dataTransfer.effectAllowed = 'move';
+            event.dataTransfer.setData('application/x-pideck-queue-message', '');
+            dragSource.current = item.id;
+            setDrag({ id: item.id });
+          }}
+          onDragEnd={() => { if (dragSource.current === item.id) clearDrag(); }}
+          onKeyDown={(event) => {
+            if (!draggable || busy.current || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
+              || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
+            event.preventDefault();
+            const up = event.key === 'ArrowUp';
+            const peer = up ? previous : following;
+            if (!peer) return;
+            const move: Drop = { targetId: peer.id, position: up ? 'before' : 'after' };
+            restore.current = { id: item.id, move };
+            update(item.id, { action: 'move', ...move });
+          }}>
+          {item.delivery === 'steer' && <span className="queued-mode">Steering</span>}
+          <span className="queued-preview">{item.preview}</span>
+        </div>
+        {(heldId === undefined || heldId === item.id) && <QueueActions item={item}
+          canSteer={canSteer} mutable={heldId === undefined} blocked={!enabled || pending} onEdit={() => startEdit(item.id)}
+          onUpdate={(change) => update(item.id, change)} />}
+      </div>}
+    </li>;
+  });
 
   return <div className="queued-messages">
     {rows.length > 0 && <>
-      <div className="queued-heading" aria-hidden="true">{headingText[0]?.props.children} <span>{headingText[1]?.props.children}</span></div>
+      <div className="queued-heading" aria-hidden="true">Queued messages <span>{ordered.length}</span></div>
       <ol className="queued-list" aria-label="Queued messages" ref={list}
         onDragOver={(event) => {
           const id = dragSource.current;
@@ -133,58 +208,16 @@ export function QueuedMessages({ selection, items = [], canSteer, enabled, editi
           event.preventDefault();
           const over = dropAt(event);
           clearDrag();
-          if (over) void update(id, { action: 'move', ...over });
+          if (over) update(id, { action: 'move', ...over });
         }}>
-        {rows.map(({ node, region: { item, editing, hasPeers, draggable } }) => {
-          const texts = node.props.children.filter(child => child.kind === 'text');
-          const preview = texts.find(child => child.props.queueRole === 'preview')?.props.children;
-          const delivery = texts.find(child => child.props.queueRole === 'delivery')?.props.children;
-          const editingLabel = texts.find(child => child.props.queueRole === 'editing')?.props.children;
-          const controls = node.props.children.filter(child => child.kind === 'column');
-          const actions = controls.find(child => child.props.queue?.area === 'actions');
-          const order = controls.find(child => child.props.queue?.area === 'order');
-          return <li key={item.id} data-queue-id={item.id} data-delivery={item.delivery}
-            data-dragging={drag?.id === item.id || undefined} data-drop={drag?.over?.targetId === item.id ? drag.over.position : undefined}>
-            {editing ? <div className="queued-edit-marker" role="status" aria-label="Editing queued message" title="Editing in the message box">
-              <Icon name="edit" width={13} height={13} /><span>{editingLabel}</span>
-            </div> : <div className="queued-row">
-              <div className="queued-message" draggable={draggable} tabIndex={hasPeers ? 0 : undefined}
-                title={draggable ? `${preview}\nDrag to reorder` : preview}
-                aria-keyshortcuts={hasPeers ? 'Alt+ArrowUp Alt+ArrowDown' : undefined}
-                onDragStart={(event) => {
-                  if (event.target !== event.currentTarget) return;
-                  if (!draggable || queue.current.pending) { event.preventDefault(); return; }
-                  event.dataTransfer.effectAllowed = 'move';
-                  event.dataTransfer.setData('application/x-pideck-queue-message', '');
-                  dragSource.current = item.id;
-                  setDrag({ id: item.id });
-                }}
-                onDragEnd={() => { if (dragSource.current === item.id) clearDrag(); }}
-                onKeyDown={(event) => {
-                  if (!draggable || queue.current.pending || !event.altKey || event.ctrlKey || event.metaKey || event.shiftKey
-                    || !['ArrowUp', 'ArrowDown'].includes(event.key)) return;
-                  event.preventDefault();
-                  const direction = event.key === 'ArrowUp' ? 'up' : 'down';
-                  const buttons = order?.props.children.filter(child => child.kind === 'button');
-                  const action = buttons?.find(child => child.props.queue?.kind === 'move' && child.props.queue.direction === direction)?.props;
-                  if (action?.queue?.kind !== 'move') return;
-                  restore.current = { id: item.id, move: action.queue.drop };
-                  action.onPress();
-                }}>
-                {delivery && <span className="queued-mode">{delivery}</span>}
-                <span className="queued-preview">{preview}</span>
-              </div>
-              {actions && <QueueActions nodes={actions.props.children} />}
-            </div>}
-          </li>;
-        })}
+        {rows}
       </ol>
     </>}
-    {notice && <div className="notice composer-notice" role="alert">
-      <Icon name="alert" /><span>{noticeText?.props.children}</span>
-      {dismiss && <button className="icon-button" type="button" aria-label={dismiss.label} onClick={dismiss.onPress}>
+    {error && <div className="notice composer-notice" role="alert">
+      <Icon name="alert" /><span>{error}</span>
+      <button className="icon-button" type="button" aria-label="Dismiss queue error" onClick={() => setError(undefined)}>
         <Icon name="close" />
-      </button>}
+      </button>
     </div>}
   </div>;
 }

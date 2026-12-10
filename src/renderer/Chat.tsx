@@ -1,30 +1,31 @@
 import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import type { ReactNode } from 'react';
-import type { ChatGap, ChatView, Commands, ImageInput, ModelOption, Project, Session, SessionActivity } from '../shared/api';
+import type { ChatGap, ChatView, Commands, ImageInput, ModelOption, Project, Session, SessionActivity, Thinking } from '../shared/api';
 import { Icon } from './Icons';
-import type { ReviewSelection } from '../ui/Message';
+import { ImageBlock } from './ChatImage';
+import { Message, type ReviewSelection } from './ChatMessage';
 import { readableError, useConversation } from './conversation';
 import { ModelPicker } from './ModelPicker';
-import { thinkingLabels } from '../ui/ModelPickerView';
-import { conversationHasContent, modelKey } from '../ui/chat';
+import { conversationHasContent, modelKey, transcriptItems } from '../ui/chat';
 import {
   acknowledgeDraft, beginQueueEdit, cancelRun, chooseDraftModel, claimQueueEdit, composerState, continueRun, editDraftText, finishQueueEdit,
   runPresentation, sendDraft,
 } from '../ui/chat-actions';
 import type { RunControlState, RunControlTracker } from '../ui/chat-actions';
-import { chatOutlet, ConversationView } from '../ui/ConversationView';
-import { newSessionDraft, retainQueueEditText } from '../ui/draft';
+import { draftTextLimit, newSessionDraft, retainQueueEditText } from '../ui/draft';
 import type { Attachment, Draft } from '../ui/draft';
-import { appendDraftImages, discardDraftImages, draftImagesBusy, removeDraftImage, restoreDraftImages } from '../ui/draft-attachments';
-import { AttachmentRecovery, ChooseAttachments, DraftAttachmentList } from '../ui/DraftAttachments';
+import { appendDraftImages, canAddDraftImages, discardDraftImages, draftImagesBusy, removeDraftImage, restoreDraftImages } from '../ui/draft-attachments';
 import { QueuedMessages } from './QueuedMessages';
-import { DesktopConversation } from './DesktopConversation';
-import { DesktopAttachments } from './DraftAttachments';
+import { RunClock } from './RunClock';
 import { useReadSessionActivity } from './session-activity';
 import type { ReadingPosition } from './preferences';
 import { flushDraftWrite, hydrateDraftImages, persistDraftImages, trackDraftAttachment } from './preferences';
 import { readProjectThinking, saveProjectThinking } from './thinking-preference';
 import './chat.css';
+
+const thinkingLabels: Record<Thinking, string> = {
+  off: 'Off', minimal: 'Minimal', low: 'Low', medium: 'Medium', high: 'High', xhigh: 'Extra high', max: 'Maximum',
+};
 
 export function EmptyScene({ icon, title, children }: {
   icon: 'mark' | 'folderPlus' | 'chat';
@@ -331,19 +332,15 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
     encodedSize: Math.ceil(file.size / 3) * 4,
     read: () => readAttachment(file),
   }))));
-  const attachmentList = DraftAttachmentList({
-    images: queueEdit ? (queueContent?.token === queueEdit.token ? queueContent.images : []) : attachments,
-    listKey: queueEdit?.token, queued: Boolean(queueEdit), disabled: draftImagesBusy(draft),
-    onRemove: queueEdit ? undefined : index => { void trackDraftAttachment(removeDraftImage(attachmentTarget, index)); },
-  });
-  const attachmentRecovery = AttachmentRecovery({
-    draft,
-    onRestore: () => { void restoreDraftImages(updateDraft, async () => {
+  const composerImages = queueEdit ? (queueContent?.token === queueEdit.token ? queueContent.images : []) : attachments;
+  const imagesBusy = draftImagesBusy(draft);
+
+  function retryImages() {
+    void restoreDraftImages(updateDraft, async () => {
       const restored = await hydrateDraftImages({ [project.id]: { [attachmentDraftId]: draft } }, window.pideck);
       return restored[project.id][attachmentDraftId].attachments;
-    }); },
-    onDiscard: () => { void trackDraftAttachment(discardDraftImages(attachmentTarget)); },
-  });
+    });
+  }
 
   async function showEarlier(gap?: ChatGap) {
     const element = scroll.current;
@@ -377,7 +374,12 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
     }
   }, [connected, forking, onFork, updateDraft]);
 
-  const run = runPresentation(view, runControl, connected, draft.sending, queueSaving);
+  const { entries, trailingGaps } = transcriptItems(view);
+  const renderGaps = (gaps: ChatGap[]) => gaps.map(gap =>
+    <button key={`${gap.after}:${gap.upTo}`} className="button history-button" type="button"
+      disabled={!connected || readingHistory} onClick={() => void showEarlier(gap)}>Load messages here</button>);
+  const { runState, runStatus, runDetail, cancelScope, controlIsContinue, showRunControl, runControlEnabled, showRunClock } =
+    runPresentation(view, runControl, connected, draft.sending, queueSaving);
   const unsupportedAttachment = attachments.length > 0 && model && !model.supportsImages;
   const showModelRecovery = !draft.sending && !draft.reading && !unsupportedAttachment && canChooseModel
     && catalogReady && !setupRequired && Boolean(desiredModel) && !model?.configured;
@@ -404,113 +406,199 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
       .filter(Boolean).join(' · ')
     : 'Choose a model';
 
-  const tree = ConversationView({
-    view, selection, api: window.pideck,
-    transcript: {
-      connected, empty, connectionError: connectionError ?? undefined, historyError, readingHistory,
-      welcomeHint: setupRequired ? 'Connect a model provider to send your first message.' : 'Ask about the codebase or describe a change.',
-      onReconnect: retry, onEarlier: gap => { void showEarlier(gap); }, onLatest: jumpVisible ? jumpToLatest : undefined,
-      toolDisclosure, onToolExpand: setToolExpanded, retainToolContent: true, onReview,
-      onCancelTool: canCancelTool ? cancelTool : undefined,
-      onFork: connected && !forking ? entryId => { void fork(entryId); } : undefined,
-      onCopy: text => window.pideck.invoke('clipboard:write', { text }),
-    },
-    composer: {
-      value: queueEdit?.text ?? text, queueing, editing: Boolean(queueEdit), opening: queueEdit?.loading,
-      readOnly: inputReadOnly,
-      onChange: value => updateDraft(current => editDraftText(current, value, queueEdit?.id)),
-      onSubmit: () => { void (queueEdit ? finishEdit(true) : send()); },
-      onCancelEdit: queueEdit ? () => { void finishEdit(false); } : undefined,
-      canSubmit: queueEdit ? canSaveQueue : canSend, saving: queueSaving, run,
-      onRunControl: () => { void (run.controlIsContinue ? resume() : cancel()); },
-      runActive: busy || agentCompacting || continuing || stopping, runScope: busy || agentCompacting,
-      runError: Boolean(runControlError), runPending: stopping || continuing, showRunDetails: true,
-      status: composerStatus, statusExtra: modelRecovery ? chatOutlet('status') : undefined,
-      queued: chatOutlet('queued'), notice: chatOutlet('notice'),
-      attachmentPreview: attachmentList ?? undefined, modelControls: chatOutlet('model'),
-    },
-  });
-  return <DesktopConversation tree={tree} project={project} selection={selection} onReview={onReview}
-    scroll={scroll} thread={thread} form={form} textarea={textarea} runState={runStateElement}
-    onScroll={(event) => {
-      const element = event.currentTarget;
-      const previous = geometry.current;
-      geometry.current = { height: element.scrollHeight, viewport: element.clientHeight };
-      if (pinned.current && previous && (previous.height !== element.scrollHeight || previous.viewport !== element.clientHeight)) {
-        element.scrollTop = element.scrollHeight;
-      } else {
-        pinned.current = element.scrollHeight - element.scrollTop - element.clientHeight < 48;
-      }
-      setJumpVisible(!pinned.current);
-      if (!watchId || historyAnchor.current) return;
-      const position = pinned.current ? undefined : visibleReadingPosition(element);
-      if (pinned.current || position) {
-        currentPosition.current = position;
-        onReadingPosition(position);
-      }
-    }}
-    onPaste={(event) => {
-      const images = [...event.clipboardData.files].filter((file) => file.type.startsWith('image/'));
-      if (queueEdit && images.length) {
-        if (!event.clipboardData.getData('text/plain')) event.preventDefault();
-        return;
-      }
-      if (images.length) {
-        if (canAttach && !startingSession) {
-          event.preventDefault();
-          void addFiles(images);
-        } else if (!event.clipboardData.getData('text/plain')) {
-          if (!startingSession) update({ error: 'Choose a model that accepts images to paste a screenshot.' });
-        }
-      }
-    }}
-    outlets={{
-      queued: selection && <QueuedMessages selection={selection} items={view?.queued} canSteer={Boolean(view?.canSteerQueued)}
-        enabled={canManageQueue}
-        editingId={queueEdit?.id} onEdit={editQueuedMessage}
-        onFocusComposer={() => textarea.current?.focus({ preventScroll: true })} />,
-      notice: (draft.error || modelsError) && <div className="notice composer-notice" role="alert">
-        <Icon name="alert" /><span>{draft.error ?? modelsError}</span>
-        {draft.imagesUnavailable ? <DesktopAttachments tree={attachmentRecovery} />
-          : draft.error && queueEdit && queueReady !== queueEdit.token
-          ? <button className="icon-button" type="button" aria-label="Retry queue edit" title="Retry opening queued message"
-            disabled={!connected} onClick={() => { update({ error: undefined }); setQueueRetry(value => value + 1); }}><Icon name="retry" /></button>
-          : modelsError && !draft.error
-          ? <button className="inline-action" type="button" onClick={onRetryModels}>Retry models</button>
-          : <button className="icon-button" type="button" aria-label="Dismiss chat notice"
-            onClick={() => update({ error: undefined })}><Icon name="close" /></button>}
-      </div>,
-      model: <div className="composer-models">
-        {queueEdit ? <span className="queue-edit-label" role="img" aria-label={queueEdit.hasImages ? 'Editing queued message with images' : 'Editing queued message'}
-          title={`Editing queued message${queueEdit.hasImages ? ' · existing image attachments are kept' : ''}`}>
-          <Icon name="edit" width={14} height={14} />{queueEdit.hasImages && <Icon name="picture" width={14} height={14} />}
-        </span> : <>
-        {canAttach && <>
-          <input className="image-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple ref={fileInput}
-            onChange={(event) => {
-              const files = [...(event.target.files ?? [])];
-              event.target.value = '';
-              void addFiles(files);
+  const submitLabel = queueing ? 'Queue next' : 'Send';
+  const thinkingOptions = model?.configured && model.thinking.length > 1 ? { level: thinking, labels: thinkingLabels } : undefined;
+
+  return (
+    <main className={`chat${empty ? ' chat--empty' : ''}`} aria-label="Conversation">
+      {!connected && (
+        <div className={`notice ${connectionError ? '' : 'notice--info'}`} role={connectionError ? 'alert' : 'status'}>
+          <Icon name={connectionError ? 'alert' : 'chat'} />
+          <span>{connectionError ?? (view ? 'Reconnecting to the session…' : 'Opening the session…')}</span>
+          {connectionError && <button className="button" type="button" onClick={retry}>Reconnect</button>}
+        </div>
+      )}
+      <div className={`chat-scroll${empty ? ' chat-scroll--empty' : ''}`} ref={scroll}
+        onScroll={(event) => {
+          const element = event.currentTarget;
+          const previous = geometry.current;
+          geometry.current = { height: element.scrollHeight, viewport: element.clientHeight };
+          if (pinned.current && previous && (previous.height !== element.scrollHeight || previous.viewport !== element.clientHeight)) {
+            element.scrollTop = element.scrollHeight;
+          } else {
+            pinned.current = element.scrollHeight - element.scrollTop - element.clientHeight < 48;
+          }
+          setJumpVisible(!pinned.current);
+          if (!watchId || historyAnchor.current) return;
+          const position = pinned.current ? undefined : visibleReadingPosition(element);
+          if (pinned.current || position) {
+            currentPosition.current = position;
+            onReadingPosition(position);
+          }
+        }}>
+        {empty ? (
+          <div className="chat-welcome">
+            <h1>What would you like to work on?</h1>
+            <p>{setupRequired ? 'Connect a model provider to send your first message.' : 'Ask about the codebase or describe a change.'}</p>
+          </div>
+        ) : hasMessages || view?.error || historyError ? (
+          <div className="chat-thread" ref={thread}>
+            {view?.hasEarlier && <button className="button history-button" type="button" disabled={!connected || readingHistory}
+              onClick={() => void showEarlier()}>{readingHistory ? 'Loading history…' : 'Load earlier messages'}</button>}
+            {historyError && <div className="notice" role="alert"><Icon name="alert" /><span>{historyError}</span></div>}
+            {entries.map(({ message, gaps }) => (
+              <div className={`chat-turn chat-turn--${message.role}`} key={message.id}>
+                {renderGaps(gaps)}
+                <Message message={message} project={project} selection={selection} onReview={onReview} onFork={connected && !forking ? fork : undefined}
+                  toolDisclosure={toolDisclosure} onToolExpand={setToolExpanded}
+                  onCancelTool={canCancelTool ? cancelTool : undefined} />
+              </div>
+            ))}
+            {renderGaps(trailingGaps)}
+          </div>
+        ) : null}
+      </div>
+      {jumpVisible && <div className="chat-jump-anchor"><button className="chat-jump" type="button" aria-label="Latest"
+        title="Jump to latest message" onClick={jumpToLatest}><Icon name="arrowDown" /></button></div>}
+      <div className="composer-wrap">
+        {selection && <QueuedMessages selection={selection} items={view?.queued} canSteer={Boolean(view?.canSteerQueued)}
+          enabled={canManageQueue}
+          editingId={queueEdit?.id} onEdit={editQueuedMessage}
+          onFocusComposer={() => textarea.current?.focus({ preventScroll: true })} />}
+        {(draft.error || modelsError) && <div className="notice composer-notice" role="alert">
+          <Icon name="alert" /><span>{draft.error ?? modelsError}</span>
+          {draft.imagesUnavailable ? <>
+            <button className="inline-action" type="button" disabled={imagesBusy} onClick={retryImages}>Retry images</button>
+            <button className="inline-action" type="button" disabled={imagesBusy}
+              onClick={() => void trackDraftAttachment(discardDraftImages(attachmentTarget))}>Discard images</button>
+          </> : draft.error && queueEdit && queueReady !== queueEdit.token
+            ? <button className="icon-button" type="button" aria-label="Retry queue edit" title="Retry opening queued message"
+              disabled={!connected} onClick={() => { update({ error: undefined }); setQueueRetry(value => value + 1); }}><Icon name="retry" /></button>
+            : modelsError && !draft.error
+            ? <button className="inline-action" type="button" onClick={onRetryModels}>Retry models</button>
+            : <button className="icon-button" type="button" aria-label="Dismiss chat notice"
+              onClick={() => update({ error: undefined })}><Icon name="close" /></button>}
+        </div>}
+        {(runStatus || showRunControl || showRunClock) && <div className="composer-run" data-run-state={runState ?? 'completed'}>
+          <div className="run-state" ref={runStateElement} role={runStatus ? runControlError || runState === 'failed' ? 'alert' : 'status' : undefined}>
+            {(busy || agentCompacting || continuing || stopping) && !runControlError && <span className="run-state-dot" />}
+            {runStatus && <span className="run-state-label">{runStatus}</span>}
+            {runDetail && <code className="run-detail" title={runDetail}>{runDetail}</code>}
+            {(busy || agentCompacting) && cancelScope && <span className="run-cancel-scope">{cancelScope}</span>}
+          </div>
+          {showRunClock && <RunClock startedAt={view!.runStartedAt!} endedAt={view?.runEndedAt} />}
+          {(showRunControl || showRunClock) && <button
+            className="composer-run-control" data-action={controlIsContinue ? 'continue' : 'cancel'} type="button"
+            title={controlIsContinue ? 'Continue unfinished work' : cancelScope ? `Cancel run. ${cancelScope}` : 'Cancel run'}
+            aria-label={controlIsContinue ? 'Continue run' : 'Cancel run'}
+            disabled={!runControlEnabled} aria-busy={stopping || continuing || undefined}
+            onKeyDown={event => {
+              if (event.repeat && (event.key === 'Enter' || event.key === ' ')) event.preventDefault();
+            }} onClick={event => {
+              if (event.detail > 1) return;
+              void (controlIsContinue ? resume() : cancel());
+            }}><Icon name={controlIsContinue ? 'play' : 'stop'} /></button>}
+        </div>}
+        <form className="composer" ref={form} onSubmit={(event) => { event.preventDefault(); void (queueEdit ? finishEdit(true) : send()); }}>
+          {composerImages.length > 0 && <div className="attachments" role="group"
+            aria-label={queueEdit ? 'Queued message attachments' : 'Message attachments'}>
+            {composerImages.map((image, index) => (
+              <div className="attachment" key={`${queueEdit?.token ?? 'draft'}/${index}`}>
+                <ImageBlock image={image} alt={`Attached image ${index + 1}`} thumbnail />
+                {!queueEdit && <button className="icon-button attachment-remove" type="button" aria-label={`Remove attached image ${index + 1}`}
+                  title="Remove image"
+                  disabled={imagesBusy}
+                  onClick={() => void trackDraftAttachment(removeDraftImage(attachmentTarget, index))}><Icon name="close" width={13} height={13} /></button>}
+              </div>
+            ))}
+          </div>}
+          <textarea ref={textarea} id="prompt" value={queueEdit?.text ?? text} maxLength={draftTextLimit(queueEdit?.text ?? text)} rows={2}
+            aria-label={queueEdit ? 'Edit queued message' : 'Message Pideck'} readOnly={inputReadOnly}
+            placeholder={queueEdit ? queueEdit.loading ? 'Opening queued message…' : 'Edit queued message…' : queueing ? 'Write a follow-up…' : 'Message Pideck…'}
+            onChange={event => {
+              const value = event.currentTarget.value;
+              updateDraft(current => editDraftText(current, value, queueEdit?.id));
+            }}
+            onKeyDown={(event) => {
+              if (queueEdit && event.key === 'Escape' && !event.nativeEvent.isComposing) {
+                event.preventDefault();
+                event.stopPropagation();
+                void finishEdit(false);
+                return;
+              }
+              if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+                event.preventDefault();
+                form.current?.requestSubmit();
+              }
+            }}
+            onPaste={(event) => {
+              const images = [...event.clipboardData.files].filter((file) => file.type.startsWith('image/'));
+              if (queueEdit && images.length) {
+                if (!event.clipboardData.getData('text/plain')) event.preventDefault();
+                return;
+              }
+              if (images.length) {
+                if (canAttach && !startingSession) {
+                  event.preventDefault();
+                  void addFiles(images);
+                } else if (!event.clipboardData.getData('text/plain')) {
+                  if (!startingSession) update({ error: 'Choose a model that accepts images to paste a screenshot.' });
+                }
+              }
             }} />
-          <DesktopAttachments tree={ChooseAttachments({ draft, supported: canAttach, onChoose: () => fileInput.current?.click() })} />
-        </>}
-        {!canChooseModel ? modelName && <span className="composer-current-model" title={modelDescription}>{modelLabel}</span> : setupRequired
-          ? <button className="button provider-setup-trigger" type="button" onClick={(event) => onSettings(desiredProvider, event.currentTarget)}>
-              <Icon name="key" width={14} height={14} /> Connect a provider
-            </button>
-          : models.length > 0 || savedConnectionsPending ? <ModelPicker id={modelPickerId} models={models} selected={model} label={modelLabel}
-              description={modelDescription} thinking={thinking} onLoadSavedModels={savedConnectionsPending ? onLoadSavedModels : undefined}
-              onThinkingChange={(level) => {
-                saveProjectThinking(project.id, level);
-                update({ thinking: level });
-              }}
-              onChoose={(option) => {
-                const key = modelKey(option);
-                updateDraft(current => chooseDraftModel(current, key, model && modelKey(model)));
-                onModelChosen(key);
-              }} /> : !modelsError && <span className="composer-current-model">Loading models…</span>}
-        </>}
-      </div>,
-      status: modelRecovery,
-    }} />
+          <div className="composer-controls">
+            <div className="composer-models">
+              {queueEdit ? <span className="queue-edit-label" role="img" aria-label={queueEdit.hasImages ? 'Editing queued message with images' : 'Editing queued message'}
+                title={`Editing queued message${queueEdit.hasImages ? ' · existing image attachments are kept' : ''}`}>
+                <Icon name="edit" width={14} height={14} />{queueEdit.hasImages && <Icon name="picture" width={14} height={14} />}
+              </span> : <>
+              {canAttach && <>
+                <input className="image-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" multiple ref={fileInput}
+                  onChange={(event) => {
+                    const files = [...(event.target.files ?? [])];
+                    event.target.value = '';
+                    void addFiles(files);
+                  }} />
+                <button className="icon-button composer-attach" type="button" title="Attach images" aria-label="Attach images"
+                  disabled={imagesBusy || !canAddDraftImages(draft, canAttach)}
+                  onClick={() => fileInput.current?.click()}><Icon name="image" /></button>
+              </>}
+              {!canChooseModel ? modelName && <span className="composer-current-model" title={modelDescription}>{modelLabel}</span> : setupRequired
+                ? <button className="button provider-setup-trigger" type="button" onClick={(event) => onSettings(desiredProvider, event.currentTarget)}>
+                    <Icon name="key" width={14} height={14} /> Connect a provider
+                  </button>
+                : models.length > 0 || savedConnectionsPending ? <ModelPicker id={modelPickerId} models={models} selected={model} label={modelLabel}
+                    description={modelDescription} thinking={thinkingOptions} onLoadSavedModels={savedConnectionsPending ? onLoadSavedModels : undefined}
+                    onThinkingChange={(level) => {
+                      saveProjectThinking(project.id, level);
+                      update({ thinking: level });
+                    }}
+                    onChoose={(option) => {
+                      const key = modelKey(option);
+                      updateDraft(current => chooseDraftModel(current, key, model && modelKey(model)));
+                      onModelChosen(key);
+                    }} /> : !modelsError && <span className="composer-current-model">Loading models…</span>}
+              </>}
+            </div>
+            <div className="composer-actions">
+              {queueEdit ? <div className="queue-edit-actions" role="group" aria-label="Queue edit actions">
+                <button className="icon-button" type="button" aria-label="Cancel queue edit" title="Cancel editing (Esc)"
+                  disabled={inputReadOnly} onClick={() => void finishEdit(false)}><Icon name="close" /></button>
+                <button className="button button--primary queue-save-button" type="submit" aria-label="Save queued message"
+                  title="Save queued message (Enter)" disabled={!canSaveQueue} aria-busy={queueSaving || undefined}>
+                  <Icon name={queueSaving ? 'spinner' : 'check'} />
+                </button>
+              </div> :
+              <button className="button button--primary send-button" type="submit" title={`${submitLabel} (Enter)`} aria-label={submitLabel}
+                disabled={!canSend}><Icon name={queueing ? 'queue' : 'arrowUp'} width={17} height={17} /></button>}
+            </div>
+          </div>
+        </form>
+        {(composerStatus || modelRecovery) && <div className="composer-status" role="status">
+          {composerStatus && <span>{composerStatus}</span>}
+          {modelRecovery}
+        </div>}
+      </div>
+    </main>
+  );
 }

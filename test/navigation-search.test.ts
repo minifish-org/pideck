@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { searchSessions } from '../src/ui/session-search';
+import { searchSessions } from '../src/renderer/session-search';
 import type { Project, Session } from '../src/shared/api';
 
 const projects: Project[] = [

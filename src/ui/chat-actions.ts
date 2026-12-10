@@ -1,4 +1,4 @@
-import type { ChatView, Commands, ModelOption, Pideck, QueueUpdate, Selection, Session, StartChat, Thinking } from '../shared/api';
+import type { ChatView, Commands, ModelOption, Pideck, Selection, Session, StartChat, Thinking } from '../shared/api';
 import { conversationBusy, defaultThinking, modelKey, resolveModel, runPhase, selectedModelKey, stopConversation, submitMessage } from './chat';
 import { readableError } from './conversation';
 import { completeAttempt, draftRequestId, draftTextLimit } from './draft';
@@ -63,7 +63,7 @@ export function composerState({
   };
 }
 
-export type ComposerState = ReturnType<typeof composerState>;
+type ComposerState = ReturnType<typeof composerState>;
 type LoadSavedModels = () => Promise<ModelOption[]>;
 
 export function chooseDraftModel(current: Draft, key: string, previousKey?: string): Draft {
@@ -78,14 +78,6 @@ export function editDraftText(current: Draft, value: string, editId?: number): D
   if (editId === undefined) return { ...current, text: value, pendingRequestId: undefined, error: undefined };
   if (current.queueEdit?.id !== editId) return current;
   return { ...current, queueEdit: { ...current.queueEdit, text: value }, error: undefined };
-}
-
-export function orderQueuedMessages(items: readonly NonNullable<ChatView['queued']>[number][]) {
-  return items.toSorted((left, right) => Number(right.delivery === 'steer') - Number(left.delivery === 'steer'));
-}
-
-export function updateQueuedMessage(api: Pideck, selection: Selection, id: number, change: QueueUpdate) {
-  return api.invoke('chat:queue-update', { ...selection, id, ...change });
 }
 
 export function beginQueueEdit(current: Draft, id: number): Draft {

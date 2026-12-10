@@ -32,6 +32,9 @@ export function distributionPathIssues(entries) {
     const path = original.replaceAll("\\", "/").replace(/^\/+/, "");
     const parts = path.split("/");
     const name = parts.at(-1);
+    if (/^app\.asar\/dist\/tui(?:\/|$)/.test(path) || path === "bin/pideck") {
+      issues.push({ path, reason: "Standalone terminal client files must be excluded from the desktop package." });
+    }
     if (parts.some(part => part === ".git" || part === ".ssh" || part === ".aws" || part === ".npm" || part === ".playwright-cli")) {
       issues.push({ path, reason: "Repository, credential or runtime cache directory must not be distributed." });
     } else if (/^\.env(?:\.|$)/i.test(name) || (!directory && (

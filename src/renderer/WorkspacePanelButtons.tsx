@@ -1,20 +1,21 @@
 import { Icon } from './Icons';
-import type { ButtonProps } from '../ui/jsx-runtime';
 
-export function WorkspacePanelButtons({ changes, terminal, changesShortcut, terminalShortcut }: {
-  changes: ButtonProps;
-  terminal: ButtonProps;
-  changesShortcut: string;
-  terminalShortcut: string;
+export function WorkspacePanelButtons({ reviewOpen, terminalVisible, disabled, reviewTitle, terminalTitle,
+  onReview, onTerminal }: {
+  reviewOpen: boolean;
+  terminalVisible: boolean;
+  disabled: boolean;
+  reviewTitle: string;
+  terminalTitle: string;
+  onReview: () => void;
+  onTerminal: () => void;
 }) {
   return <div className="title-panels" role="group" aria-label="Workspace panels">
-    <button className="icon-button panel-toggle" id="toggle-review" type="button" aria-label={changes.label}
-      title={`${changes.selected ? 'Hide changes' : 'Show project changes'} (${changesShortcut})`}
-      aria-pressed={changes.selected} aria-controls={changes.selected ? 'review-panel' : undefined}
-      disabled={changes.disabled} onClick={changes.onPress}><Icon name="diff" /></button>
-    <button className="icon-button panel-toggle" id="toggle-terminal" type="button" aria-label={terminal.label}
-      title={`${terminal.selected ? 'Hide terminal' : 'Show terminal'} (${terminalShortcut})`}
-      aria-pressed={terminal.selected} aria-controls={terminal.selected ? 'workspace-terminal' : undefined}
-      disabled={terminal.disabled} onClick={terminal.onPress}><Icon name="terminal" /></button>
+    <button className="icon-button panel-toggle" id="toggle-review" type="button" aria-label="Changes"
+      title={reviewTitle} aria-pressed={reviewOpen} aria-controls={reviewOpen ? 'review-panel' : undefined}
+      disabled={disabled} onClick={onReview}><Icon name="diff" /></button>
+    <button className="icon-button panel-toggle" id="toggle-terminal" type="button" aria-label="Terminal"
+      title={terminalTitle} aria-pressed={terminalVisible} aria-controls={terminalVisible ? 'workspace-terminal' : undefined}
+      disabled={disabled} onClick={onTerminal}><Icon name="terminal" /></button>
   </div>;
 }
