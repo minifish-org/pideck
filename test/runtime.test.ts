@@ -850,7 +850,8 @@ test("a native final answer stays completed when an earlier legacy boundary leav
 });
 
 test("native transcript retains watched entries, loads earlier history, and forks a selected entry", async () => {
-  const { root, runtime, project, selection, input, faux } = await openFixture();
+  const { root, runtime: original, project, selection, input, faux, open } = await openFixture();
+  let runtime = original;
   try {
     let ongoing!: ChatView;
     const live = await runtime.watch(selection, view => { ongoing = view; });
@@ -868,6 +869,27 @@ test("native transcript retains watched entries, loads earlier history, and fork
     const history = await runtime.watch(selection, view => { reopened = view; });
     assert.equal(reopened.hasEarlier, true);
     assert.ok(!textIn(reopened, "Turn 0."));
+    const find = (query: string, scope = selection) => runtime.searchMessages({
+      ...scope, mode: "chat", query, matchCase: false, requestId: randomUUID(),
+    }, new AbortController().signal);
+    const matches = await find("reply 0.");
+    assert.equal(matches.items.length, 1);
+    const hit = matches.items[0]!;
+    assert.ok("messageId" in hit && hit.role === "assistant");
+    assert.equal((await find("")).items.length, turns);
+    await assert.rejects(find("turn", { ...selection, projectId: randomUUID() }), /Session not found/);
+    assert.ok(!textIn(reopened, "Turn 0."), "Searching must not change the active transcript.");
+    let jumped!: ChatView;
+    const jump = await runtime.watch(selection, view => { jumped = view; });
+    await jump.reveal(hit.entryId);
+    assert.ok(jumped.messages.some(message => message.id === hit.messageId));
+    assert.ok(textIn(jumped, "Reply 54.") && !textIn(jumped, "Reply 25.") && jumped.gaps?.length);
+    const middle = (await find("Turn 25.")).items[0]!;
+    assert.ok("entryId" in middle);
+    await jump.reveal(middle.entryId);
+    assert.ok(textIn(jumped, "Turn 25.") && textIn(jumped, "Reply 54.") && textIn(jumped, "Turn 0."));
+    assert.equal(new Set(jumped.messages.map(message => message.id)).size, jumped.messages.length);
+    await assert.rejects(jump.reveal(9_999_999), /no longer available/);
     while (reopened.hasEarlier) await history.loadEarlier();
     assert.ok(textIn(reopened, "Turn 0."));
     assert.equal(reopened.hasEarlier, undefined);
@@ -888,10 +910,20 @@ test("native transcript retains watched entries, loads earlier history, and fork
     assert.ok(textIn(restored, "Reply 25."));
     anchored.dispose();
 
+    faux.setResponses([fauxAssistantMessage("Watching after the jump.")]);
+    const continued = waitForView(runtime, selection, view => view.status === "idle" && textIn(view, "Watching after the jump."));
+    await runtime.send({ ...input, text: "Keep following the original conversation." });
+    await continued;
+    assert.ok(textIn(jumped, "Turn 0.") && textIn(jumped, "Watching after the jump."));
+    assert.equal(new Set(jumped.messages.map(message => message.id)).size, jumped.messages.length);
+    jump.dispose();
+
     const forked = await runtime.fork(selection, firstAnswer.entryId);
     assert.notEqual(forked.id, selection.sessionId);
     assert.equal(forked.projectId, selection.projectId);
     const branch = { projectId: selection.projectId, sessionId: forked.id };
+    assert.equal((await find("reply 0.", branch)).items.length, 1);
+    assert.equal((await find("Turn 1.", branch)).items.length, 0);
     const forkView = await waitForView(runtime, branch, () => true);
     assert.ok(textIn(forkView, "Reply 0."));
     assert.ok(!textIn(forkView, "Turn 1."));
@@ -907,12 +939,21 @@ test("native transcript retains watched entries, loads earlier history, and fork
       block => block.type === "tool" && block.status === "done" && block.output?.trim() === project.directory,
     ));
     assert.ok(command?.entryId);
+    assert.equal((await find(project.directory, branch)).items.length, 0, "Tool output must stay outside message search.");
+    assert.equal((await find("pwd", branch)).items.length, 0, "Tool arguments must stay outside message search.");
     const beforeResult = await runtime.fork(branch, command.entryId);
     const exactFork = await waitForView(runtime, { ...branch, sessionId: beforeResult.id }, () => true);
     assert.ok(exactFork.messages.some(message => message.blocks.some(
       block => block.type === "tool" && block.output === "Tool result unavailable in this fork.",
     )));
     assert.ok(!textIn(exactFork, "Branch is independent."));
+    await runtime.close();
+    runtime = await open();
+    assert.deepEqual((await find("reply 0.")).items, matches.items);
+    assert.equal((await find("Watching after the jump.", branch)).items.length, 0);
+    assert.equal((await find("Branch is independent.", branch)).items.length, 1);
+    await assert.rejects(runtime.searchMessages({ ...selection, mode: "chat", query: "reply",
+      matchCase: false, requestId: randomUUID() }, AbortSignal.abort()), { name: "AbortError" });
   } finally {
     await runtime.close();
     await rm(root, { recursive: true, force: true });
@@ -997,6 +1038,9 @@ test("native steering and follow-up queue the selected delivery and deduplicate 
     await runtime.send(steer);
     const queued = await waitForView(runtime, selection, view => view.queued?.length === 2);
     assert.deepEqual(queued.queued?.map(item => item.delivery), ["follow-up", "steer"]);
+    const findPrompts = () => runtime.searchMessages({ ...selection, requestId: randomUUID(), mode: "chat", query: "",
+      matchCase: false }, new AbortController().signal);
+    assert.deepEqual((await findPrompts()).items.map(hit => hit.excerpt), [first.text], "Unsent queue items must stay out of recent prompts.");
     await new Promise(resolve => setTimeout(resolve, 80));
     release.resolve();
     await steered.promise;
@@ -1010,7 +1054,7 @@ test("native steering and follow-up queue the selected delivery and deduplicate 
     assert.ok(followUpRun.runStartedAt! >= queuedAt + 60, "The live clock excludes the queued follow-up's waiting time.");
     assert.notEqual(followUpRun.runStartedAt, initialRun.runStartedAt);
     finishFollowing.resolve();
-    const completed = await waitForView(runtime, selection, view => Boolean(answerWithTiming(view, "Follow-up finished.")));
+    const completed = await waitForView(runtime, selection, view => view.runEndedAt !== undefined && Boolean(answerWithTiming(view, "Follow-up finished.")));
     assert.deepEqual(
       completed.messages.filter(message => message.role === "user").map(message => message.requestId),
       [first.requestId, steer.requestId, followUp.requestId],
@@ -1022,9 +1066,12 @@ test("native steering and follow-up queue the selected delivery and deduplicate 
     const followUpAnswer = answerWithTiming(completed, "Follow-up finished.")!;
     assert.ok(currentAnswer.durationMs! >= steerMessage.timestamp! - firstMessage.timestamp!, "Steering does not reset the interaction's start.");
     assert.ok(followUpMessage.timestamp! - queuedAt >= 60, "A queued message gets its native timestamp when placed.");
-    assert.ok(followUpAnswer.durationMs! < followUpMessage.timestamp! - queuedAt, "Follow-up timing excludes its queue wait.");
+    // The run itself can take longer than the wait on a busy machine.
+    assert.equal(completed.runStartedAt, followUpMessage.timestamp);
+    assert.equal(followUpAnswer.durationMs, completed.runEndedAt! - followUpMessage.timestamp!, "Follow-up timing excludes its queue wait.");
     assert.equal(completed.messages.filter(message => message.durationMs !== undefined).length, 2);
     assert.equal(completed.queued, undefined);
+    assert.deepEqual((await findPrompts()).items.map(hit => hit.excerpt), [followUp.text, steer.text, first.text]);
     await assert.rejects(runtime.send({ ...steer, requestId: randomUUID() }), /idle/i);
   } finally {
     release.resolve();

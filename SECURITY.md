@@ -17,7 +17,7 @@ Include the Pideck version and build commit, operating system and architecture, 
 - The trusted workspace host stores provider credentials in a local plaintext file. On POSIX systems, it requires a regular file owned by the current user with mode `0600`. Ordinary chat, drafts, code in tool output, screenshots, and browser state also have no application-level encryption. See [Data and privacy](README.md#data-and-privacy) for locations and removal behavior.
 - Inference requests go to the selected model endpoint and may contain source code, images, and command output. That service's privacy and retention policies apply.
 - Browser automation uses isolated conversation profiles. Isolation from your normal browser profile does not make visited pages or saved browser state safe to publish.
-- Local macOS builds are ad-hoc signed and are not Apple-notarized releases. Do not disable operating-system security controls to run an unfamiliar build.
+- Starting with v0.1.21, official macOS releases include a Developer ID signed and Apple-notarized app and disk image. Local builds can use ad-hoc signing. Keep Gatekeeper enabled and check the source tag, build details and checksums for the release you downloaded.
 - Updater-enabled macOS builds use Sparkle in the trusted main process. Both update feeds and archives must authenticate against the Ed25519 public key embedded in the installed application; invalid signatures fail closed. This update signature is separate from Apple code signing. The private update-signing key remains in the release builder's Keychain and is never shipped. The renderer cannot choose a feed or request filesystem installation. Installation waits for a clean workspace shutdown and preference flush.
 
 ## Validation

@@ -91,6 +91,9 @@ export function installDesktopMenu(reopen: () => void, checkForUpdates: (window?
     ] },
     { label: mac ? "View" : "&View", submenu: [
       command("search-sessions", "Search Sessions…", "CommandOrControl+K"),
+      command("find-file", "Find File…", "CommandOrControl+P"),
+      command("find-code", "Find in Project…", "CommandOrControl+Shift+F"),
+      command("find-message", "Find in Conversation…", "CommandOrControl+F"),
       separator,
       command("toggle-navigation", "Sidebar", "CommandOrControl+Shift+B", "checkbox"),
       command("toggle-review", "Changes", "CommandOrControl+Shift+D", "checkbox"),
@@ -121,6 +124,9 @@ export function installDesktopMenu(reopen: () => void, checkForUpdates: (window?
     const commands = {
       "open-project": { enabled: current.canOpenProject },
       "search-sessions": { enabled: current.canSearchSessions },
+      "find-file": { enabled: current.canUseWorkspace },
+      "find-code": { enabled: current.canUseWorkspace },
+      "find-message": { enabled: current.canUseWorkspace },
       "new-session": { enabled: current.canCreateSession },
       settings: { enabled: current.canOpenSettings },
       "toggle-navigation": { enabled: current.canToggleNavigation, checked: current.navigationVisible },

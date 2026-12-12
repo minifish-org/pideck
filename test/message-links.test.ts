@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -93,6 +93,12 @@ test("read-only previews bound content and preserve UTF-8 project filenames with
   assert.deepEqual(await readMessageFile(project, "词 #%.ts"), { path: "词 #%.ts", contents: source });
   assert.deepEqual(await readMessageFile(project, "local.ts"), { path: "词 #%.ts", contents: source });
   assert.deepEqual(await readMessageFile(project, "empty.ts"), { path: "empty.ts", contents: "" });
+  const candidate = await lstat(join(project, "词 #%.ts"));
+  assert.equal((await readMessageFile(project, "词 #%.ts", undefined, candidate)).contents, source);
+  await assert.rejects(readMessageFile(project, "local.ts", undefined, candidate), /changed while searching/);
+  const empty = await lstat(join(project, "empty.ts"));
+  await writeFile(join(project, "empty.ts"), "grew");
+  await assert.rejects(readMessageFile(project, "empty.ts", undefined, empty), /changed while searching/);
   for (const [path, reason] of [["large.ts", /1 MB/], ["binary.bin", /binary/], ["encoded.txt", /UTF-8/]] as const) {
     const preview = await readMessageFile(project, path);
     assert.equal(preview.contents, null);

@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { Runtime, shutdownDrainBudgetMs } from "./runtime";
 import type { ChatWatch } from "./chat-watch";
 import { listChanges, readPatch, watchChanges } from "./review";
+import { searchProject } from "./search";
 import { readMessageFile, resolveMessageFile } from "./message-links";
 import { Terminals } from "./terminal";
 import type { FromHost, HostRequest, RemovalTarget, ToHost } from "../shared/transport";
@@ -23,7 +24,9 @@ let removing: RemovalTarget | undefined;
 const closedOwners = new Set<number>();
 const watches = new Map<number, Map<string, Selection & { watch?: ChatWatch }>>();
 const activityWatches = new Map<number, { id: string; dispose: () => void }>();
-const reviews = new Map<string, Set<{ owner: number; requestId?: string; sessionId?: string; controller: AbortController; pending: Promise<unknown> }>>();
+type ReadRequest = { kind: "search" | "file" | "image"; requestId: string; sessionId?: string };
+type ReadJob = { owner: number; request?: ReadRequest; controller: AbortController; pending: Promise<unknown> };
+const workspaceReads = new Map<string, Set<ReadJob>>();
 const reviewWatches = new Map<number, { projectId: string; subscriptionId: string; controller: AbortController }>();
 
 function send(message: FromHost) {
@@ -56,8 +59,8 @@ function closeOwner(owner: number, windowId = owner, preserveQueueEdits = false)
   activityWatches.get(owner)?.dispose();
   activityWatches.delete(owner);
   closeReviewWatch(owner);
-  for (const jobs of reviews.values()) for (const job of jobs) {
-    if (job.owner === owner) job.controller.abort(new Error("Review stopped because the window closed."));
+  for (const jobs of workspaceReads.values()) for (const job of jobs) {
+    if (job.owner === owner) job.controller.abort(new Error("The workspace window closed."));
   }
   terminals.closeOwner(owner);
   auth?.closeOwner(owner);
@@ -76,23 +79,26 @@ function matchesRemoval(target: RemovalTarget, projectId: string, sessionId?: st
   return target.projectId === projectId && (!target.sessionId || target.sessionId === sessionId);
 }
 
-async function runReview<T>(runtime: Runtime, owner: number, projectId: string,
-  read: (cwd: string, signal: AbortSignal) => Promise<T>, requestId?: string, sessionId?: string) {
+async function runRead<T>(runtime: Runtime, owner: number, projectId: string,
+  read: (cwd: string, signal: AbortSignal) => Promise<T>, request?: ReadRequest) {
   requireOpenWorkspace(projectId);
   const project = runtime.requireProject(projectId);
-  const jobs = reviews.get(projectId) ?? new Set();
-  if (requestId && [...jobs].some(job => job.owner === owner && job.requestId === requestId)) {
-    throw new Error("This file preview is already opening.");
+  const jobs = workspaceReads.get(projectId) ?? new Set<ReadJob>();
+  if (request && [...jobs].some(job => job.owner === owner && job.request?.requestId === request.requestId)) {
+    throw new Error("This request is already running.");
+  }
+  if (request?.kind === "search") for (const job of jobs) {
+    if (job.owner === owner && job.request?.kind === "search") job.controller.abort(new Error("Search superseded."));
   }
   const controller = new AbortController();
   const pending = Promise.resolve().then(() => read(project.directory, controller.signal));
-  const job = { owner, requestId, sessionId, controller, pending };
+  const job = { owner, request, controller, pending };
   jobs.add(job);
-  reviews.set(projectId, jobs);
+  workspaceReads.set(projectId, jobs);
   try { return await pending; }
   finally {
     jobs.delete(job);
-    if (!jobs.size) reviews.delete(projectId);
+    if (!jobs.size) workspaceReads.delete(projectId);
   }
 }
 
@@ -103,9 +109,9 @@ async function executeRemoval(runtime: Runtime, target: RemovalTarget, scope: st
   let result: RemovalResult | undefined;
   try {
     result = await runtime.remove(target, scope, async () => {
-      const jobs = [...(reviews.get(target.projectId) ?? [])].filter(job =>
-        matchesRemoval(target, target.projectId, job.sessionId));
-      for (const job of jobs) job.controller.abort(new Error("Preview stopped for workspace removal."));
+      const jobs = [...(workspaceReads.get(target.projectId) ?? [])].filter(job =>
+        matchesRemoval(target, target.projectId, job.request?.sessionId));
+      for (const job of jobs) job.controller.abort(new Error("Read stopped for workspace removal."));
       await Promise.all([
         ...(!target.sessionId ? [terminals.closeProject(target.projectId)] : []),
         Promise.allSettled(jobs.map(job => job.pending)),
@@ -136,8 +142,9 @@ async function executeRemoval(runtime: Runtime, target: RemovalTarget, scope: st
 async function handle(request: HostRequest): Promise<unknown> {
   const { owner, windowId = owner, command, payload } = request;
   if (!runtime || !auth || closing || (closedOwners.has(owner) && command !== "owner:close")) throw new Error("The workspace host is closed.");
-  if (removing && (command === "chat:watch" || command === "chat:earlier" || command === "chat:image" || command === "chat:reply-image")
-      && matchesRemoval(removing, payload.projectId, payload.sessionId)) {
+  if (removing && (command === "chat:watch" || command === "chat:earlier" || command === "chat:reveal"
+      || command === "chat:image" || command === "chat:reply-image" || command === "search:query" && payload.mode === "chat")
+      && "sessionId" in payload && matchesRemoval(removing, payload.projectId, payload.sessionId)) {
     throw new Error("This conversation is being removed.");
   }
   switch (command) {
@@ -219,16 +226,8 @@ async function handle(request: HostRequest): Promise<unknown> {
     case "chat:image":
       return runtime.readChatImage(payload);
     case "chat:reply-image":
-      return runReview(runtime, owner, payload.projectId, (_cwd, signal) => runtime!.readReplyImage(payload, signal), payload.requestId, payload.sessionId);
-    case "chat:reply-image-cancel": {
-      runtime.requireProject(payload.projectId);
-      for (const job of reviews.get(payload.projectId) ?? []) {
-        if (job.owner === owner && job.sessionId === payload.sessionId && job.requestId === payload.requestId) {
-          job.controller.abort(new Error('Image preview stopped.'));
-        }
-      }
-      return;
-    }
+      return runRead(runtime, owner, payload.projectId, (_cwd, signal) => runtime!.readReplyImage(payload, signal),
+        { kind: "image", requestId: payload.requestId, sessionId: payload.sessionId });
     case "chat:queue-read":
       return runtime.readQueuedInput(payload);
     case "chat:queue-edit-start":
@@ -249,11 +248,13 @@ async function handle(request: HostRequest): Promise<unknown> {
       return runtime.fork(payload, payload.entryId, payload.title);
     case "chat:unwatch":
       return unwatch(owner, payload.subscriptionId);
+    case "chat:reveal":
     case "chat:earlier": {
       const entry = watches.get(owner)?.get(payload.subscriptionId);
       if (!entry?.watch || entry.projectId !== payload.projectId || entry.sessionId !== payload.sessionId) {
         throw new Error("This conversation watch is no longer active.");
       }
+      if (command === "chat:reveal") return entry.watch.reveal(payload.entryId);
       return payload.gap ? entry.watch.fillGap(payload.gap) : entry.watch.loadEarlier();
     }
     case "chat:watch": {
@@ -289,18 +290,29 @@ async function handle(request: HostRequest): Promise<unknown> {
       }
       return;
     }
+    case "search:query":
+      return runRead(runtime, owner, payload.projectId, (cwd, signal) => payload.mode === "chat"
+        ? runtime!.searchMessages(payload, signal) : searchProject(cwd, payload, signal),
+        { kind: "search", requestId: payload.requestId, sessionId: payload.mode === "chat" ? payload.sessionId : undefined });
     case "review:list":
-      return runReview(runtime, owner, payload.projectId, listChanges);
+      return runRead(runtime, owner, payload.projectId, listChanges);
     case "review:patch":
-      return runReview(runtime, owner, payload.projectId, (cwd, signal) => readPatch(cwd, payload.path, signal));
+      return runRead(runtime, owner, payload.projectId, (cwd, signal) => readPatch(cwd, payload.path, signal));
     case "review:resolve-link":
-      return runReview(runtime, owner, payload.projectId, (cwd, signal) => resolveMessageFile(cwd, payload.href, signal));
+      return runRead(runtime, owner, payload.projectId, (cwd, signal) => resolveMessageFile(cwd, payload.href, signal));
     case "review:file":
-      return runReview(runtime, owner, payload.projectId, (cwd, signal) => readMessageFile(cwd, payload.path, signal), payload.requestId);
+      return runRead(runtime, owner, payload.projectId, (cwd, signal) => readMessageFile(cwd, payload.path, signal),
+        { kind: "file", requestId: payload.requestId });
+    case "chat:reply-image-cancel":
+    case "search:cancel":
     case "review:file-cancel": {
       runtime.requireProject(payload.projectId);
-      for (const job of reviews.get(payload.projectId) ?? []) {
-        if (job.owner === owner && job.requestId === payload.requestId) job.controller.abort(new Error("File preview stopped."));
+      const kind = command === "search:cancel" ? "search" : command === "review:file-cancel" ? "file" : "image";
+      for (const job of workspaceReads.get(payload.projectId) ?? []) {
+        if (job.owner === owner && job.request?.kind === kind && job.request.requestId === payload.requestId
+          && (command !== "chat:reply-image-cancel" || job.request.sessionId === payload.sessionId)) {
+          job.controller.abort(new Error(kind === "search" ? "Search stopped." : "Preview stopped."));
+        }
       }
       return;
     }
@@ -394,7 +406,7 @@ port.on("message", ({ data }: { data: ToHost }) => {
   } else if (data.type === "shutdown" && !closing) {
     closing = true;
     const drainUntil = performance.now() + shutdownDrainBudgetMs;
-    for (const jobs of reviews.values()) for (const job of jobs) job.controller.abort();
+    for (const jobs of workspaceReads.values()) for (const job of jobs) job.controller.abort();
     const owners = new Set([...watches.keys(), ...activityWatches.keys(), ...reviewWatches.keys()]);
     void (async () => {
       const errors: unknown[] = [];

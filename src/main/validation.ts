@@ -138,6 +138,7 @@ const validators = {
   "chat:watch": (value) => object(value) && selection(value) && match(value.subscriptionId, id)
     && (value.readingEntryId === undefined || entry(value.readingEntryId)),
   "chat:unwatch": (value) => object(value) && match(value.subscriptionId, id),
+  "chat:reveal": (value) => object(value) && selection(value) && match(value.subscriptionId, id) && entry(value.entryId),
   "chat:image": (value) => object(value) && selection(value) && entry(value.entryId)
     && integer(value.messageIndex, 0, 10_000) && integer(value.contentIndex, 0, 10_000),
   "chat:reply-image": (value) => object(value) && selection(value) && entry(value.entryId) && match(value.requestId, id)
@@ -168,6 +169,13 @@ const validators = {
   "chat:task-cancel": (value) => object(value) && selection(value) && entry(value.taskId),
   "chat:fork": (value) => object(value) && selection(value) && entry(value.entryId)
     && (value.title === undefined || string(value.title, sessionTitleLimit)),
+  "search:query": (value) => object(value) && project(value) && match(value.requestId, id)
+    && string(value.query, 240) && !/[\r\n]/.test(value.query) && typeof value.matchCase === "boolean"
+    && (value.mode === "chat" ? selection(value) && value.changedOnly === undefined && value.pathFilter === undefined
+      : value.sessionId === undefined && (value.changedOnly === undefined || typeof value.changedOnly === "boolean")
+      && (value.mode === "files" && value.pathFilter === undefined
+        || value.mode === "code" && Boolean(value.query.trim()) && string(value.pathFilter, 240) && !/[\r\n]/.test(value.pathFilter))),
+  "search:cancel": (value) => object(value) && project(value) && match(value.requestId, id),
   "review:list": (value) => object(value) && project(value),
   "review:patch": (value) => object(value) && project(value) && string(value.path, 4096) && value.path.length > 0,
   "review:resolve-link": (value) => object(value) && project(value) && string(value.href, 16_384)

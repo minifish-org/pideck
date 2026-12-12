@@ -1,10 +1,10 @@
-import { constants } from "node:fs";
+import { constants, type Stats } from "node:fs";
 import { open, realpath, stat } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
 import { projectMessageLink, type ProjectLink } from "../shared/message-links.js";
 import type { ImageInput, ReviewFileContents } from "../shared/api.js";
 
-const fileLimit = 1024 * 1024;
+export const filePreviewLimit = 1024 * 1024;
 
 function scopedPath(root: string, path: string) {
   const scoped = relative(root, path);
@@ -41,8 +41,11 @@ export async function resolveMessageFile(directory: string, href: string, signal
   return { path, ...(target.line !== undefined ? { line: target.line } : {}) };
 }
 
-async function readProjectBytes(directory: string, relativePath: string, limit: number, signal?: AbortSignal) {
+async function readProjectBytes(directory: string, relativePath: string, limit: number, signal?: AbortSignal, candidate?: Stats) {
   const target = await projectFile(directory, relativePath, signal);
+  // A search has already checked this regular file and reserved its size.
+  // Don't follow a replacement link or spend the reservation on another file.
+  if (candidate && target.requested !== target.absolute) throw new Error("This file changed while searching.");
   // Open the resolved regular file without following a replacement leaf symlink.
   // Nonblocking mode also prevents a replaced FIFO from hanging the trusted host.
   const handle = await open(target.absolute, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
@@ -50,8 +53,13 @@ async function readProjectBytes(directory: string, relativePath: string, limit: 
     signal?.throwIfAborted();
     const before = await handle.stat();
     if (!before.isFile()) throw new Error("This link does not refer to a project file.");
+    if (candidate && (candidate.dev !== before.dev || candidate.ino !== before.ino || candidate.size !== before.size)) {
+      throw new Error("This file changed while searching.");
+    }
     if (before.size > limit) return { path: target.path, bytes: null };
-    const buffer = Buffer.alloc(limit + 1);
+    // Most project files are much smaller than the preview limit. Read one
+    // extra byte to detect a file growing between stat and the final check.
+    const buffer = Buffer.alloc(before.size + 1);
     let length = 0;
     while (length < buffer.length) {
       signal?.throwIfAborted();
@@ -63,7 +71,7 @@ async function readProjectBytes(directory: string, relativePath: string, limit: 
     const current = await realpath(target.requested);
     scopedPath(target.root, current);
     const after = await stat(current);
-    if (current !== target.absolute || before.dev !== after.dev || before.ino !== after.ino
+    if (length !== before.size || current !== target.absolute || before.dev !== after.dev || before.ino !== after.ino
       || before.size !== after.size || before.mtimeMs !== after.mtimeMs) {
       throw new Error("This file changed while opening. Try again.");
     }
@@ -74,16 +82,21 @@ async function readProjectBytes(directory: string, relativePath: string, limit: 
   }
 }
 
-export async function readMessageFile(directory: string, relativePath: string, signal?: AbortSignal): Promise<ReviewFileContents> {
-  const { path, bytes } = await readProjectBytes(directory, relativePath, fileLimit, signal);
+export async function readMessageFile(directory: string, relativePath: string, signal?: AbortSignal, candidate?: Stats): Promise<ReviewFileContents> {
+  const { path, bytes } = await readProjectBytes(directory, relativePath, filePreviewLimit, signal, candidate);
   if (!bytes) return { path, contents: null, reason: "This file exceeds the 1 MB preview limit." };
   let contents: string;
   try { contents = new TextDecoder("utf-8", { fatal: true }).decode(bytes); }
   catch { return { path, contents: null, reason: "This file is not UTF-8 text and cannot be previewed." }; }
-  if (contents.includes("\0") || (contents.match(/[\u0001-\u0008\u000b\u000e-\u001f]/g)?.length ?? 0) > contents.length / 100) {
-    return { path, contents: null, reason: "This binary file cannot be previewed." };
-  }
+  if (contents.includes("\0") || hasBinaryControls(contents)) return { path, contents: null, reason: "This binary file cannot be previewed." };
   return { path, contents };
+}
+
+function hasBinaryControls(contents: string) {
+  const controls = /[\u0001-\u0008\u000b\u000e-\u001f]/g;
+  let count = 0;
+  while (controls.test(contents)) if (++count > contents.length / 100) return true;
+  return false;
 }
 
 export async function readMessageImage(directory: string, relativePath: string, signal?: AbortSignal): Promise<ImageInput> {

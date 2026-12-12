@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 
 // A local Azure Responses endpoint speaks the real pi-ai wire protocol. No
 // application code, IPC, Durable tasks, or model adapter is replaced in the test.
-export async function openSmokeProvider() {
+export async function openSmokeProvider({ holdFirstReply = false } = {}) {
   const requests = [];
   const userAgents = [];
   const failures = [];
@@ -75,6 +75,10 @@ export async function openSmokeProvider() {
         item = { type: "message", id: "msg_" + id, role: "assistant", status: "in_progress", content: [] };
         emit({ type: "response.output_item.added", output_index: 0, item });
         emit({ type: "response.output_text.delta", output_index: 0, content_index: 0, delta: partial });
+        if (holdFirstReply && partial === "Package stream") {
+          holdFirstReply = false;
+          await gate("First reply").released;
+        }
         if (held) {
           held.entered++;
           for (const waiter of held.waiters) waiter();

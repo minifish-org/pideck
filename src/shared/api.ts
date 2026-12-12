@@ -154,6 +154,17 @@ export type ReviewPatch = { patch: string | null; reason?: string };
 export type ReviewFileContents = { path: string; contents: string | null; reason?: string };
 type ReviewWatchRef = { projectId: string; subscriptionId: string };
 
+export type FileLocation = { path: string; line?: number; endLine?: number };
+export type SearchQuery = { query: string; matchCase: boolean } & (
+  | { mode: "files"; changedOnly?: boolean }
+  | { mode: "code"; pathFilter: string; changedOnly?: boolean }
+  | { mode: "chat"; sessionId: string }
+);
+export type SearchMode = SearchQuery["mode"];
+export type FileHit = FileLocation & { excerpt?: string };
+export type MessageHit = { messageId: string; entryId: number; role: "user" | "assistant"; timestamp: number; excerpt: string };
+export type SearchResults = { items: (FileHit | MessageHit)[]; limited?: boolean; skipped?: number };
+
 type TerminalRef = { projectId: string; terminalId: string };
 type TerminalSize = { cols: number; rows: number };
 export type TerminalOpen = { terminalId: string; data: string; sequence: number; exited: boolean };
@@ -200,6 +211,7 @@ export type Commands = {
   "chat:watch": [WatchRef & { readingEntryId?: number }, void];
   "chat:unwatch": [{ subscriptionId: string }, void];
   "chat:earlier": [WatchRef & { gap?: Pick<ChatGap, "after" | "upTo"> }, void];
+  "chat:reveal": [WatchRef & { entryId: number }, void];
   "chat:image": [Selection & ChatImageRef, ImageInput];
   "chat:reply-image": [Selection & { entryId: number; href: string; requestId: string }, ImageInput & { source: 'conversation' | 'file' }];
   "chat:reply-image-cancel": [Selection & { requestId: string }, void];
@@ -214,6 +226,8 @@ export type Commands = {
   "chat:continue": [Selection & { requestId: string; model?: ModelRef; thinking?: Thinking }, void];
   "chat:task-cancel": [Selection & { taskId: number }, void];
   "chat:fork": [Selection & { entryId: number; title?: string }, Session];
+  "search:query": [SearchQuery & { projectId: string; requestId: string }, SearchResults];
+  "search:cancel": [{ projectId: string; requestId: string }, void];
   "review:list": [{ projectId: string }, ReviewFile[]];
   "review:patch": [{ projectId: string; path: string }, ReviewPatch];
   "review:resolve-link": [{ projectId: string; href: string }, ProjectLink];
@@ -229,7 +243,8 @@ export type Commands = {
   "terminal:sync": [TerminalRef & { through: number; replay?: true }, TerminalEvent[]];
 };
 export type Command = keyof Commands;
-export type MenuAction = "open-project" | "search-sessions" | "new-session" | "settings" | "toggle-navigation" | "toggle-review" | "toggle-terminal" | "focus-composer";
+export type MenuAction = "open-project" | "search-sessions" | "find-file" | "find-code" | "find-message"
+  | "new-session" | "settings" | "toggle-navigation" | "toggle-review" | "toggle-terminal" | "focus-composer";
 export type MenuState = {
   canOpenProject: boolean;
   canSearchSessions: boolean;

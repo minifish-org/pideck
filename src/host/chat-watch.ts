@@ -13,6 +13,7 @@ const context = BACKGROUND_CONTEXT;
 export type ChatWatch = {
   dispose(): void;
   loadEarlier(): Promise<void>;
+  reveal(entryId: number): Promise<void>;
   fillGap(gap: Pick<ChatGap, "after" | "upTo">): Promise<void>;
 };
 
@@ -198,6 +199,21 @@ export async function watchConversation(
     scope.cancel();
     onError?.("The conversation watch disconnected. Reconnect to refresh.");
   }
+  // Reading-position restoration and explicit jumps share the same bounded
+  // window. Keep the live tail attached while Durable fills older ranges.
+  async function includeEntry(initial: ConversationView, entryId: number) {
+    if (initial.before === undefined || entryId > initial.before) return;
+    const entry = entryId as EntryId;
+    const [previous, following] = await Promise.all([
+      conversation.entries({ maxEntryId: (entry - 1) as EntryId, order: "descending" }, 13, undefined, scope.context),
+      conversation.entries({ minEntryId: entry, maxEntryId: initial.before, order: "ascending" }, 38, undefined, scope.context),
+    ]);
+    if (stopped || !following.items.some(({ id }) => id === entry)) return;
+    const preceding = previous.items.slice(0, 12).reverse();
+    const before = previous.items[12]?.id
+      ?? (previous.next === undefined ? undefined : ((preceding[0]?.id ?? entry) - 1) as EntryId);
+    transcript.merge({ ...initial, before, entries: [...preceding, ...following.items] });
+  }
   try {
     const observedGraph = await harness.observeTaskGraph({
       advance(call) { if (call.kind === "value") { graph = call.value; changed(); } },
@@ -219,19 +235,7 @@ export async function watchConversation(
     detach.add(observedEdit.detach);
     if (!editAdvanced) queueEdit = observedEdit.value;
     const initial = currentView(nativeView);
-    if (readingEntryId !== undefined && initial.before !== undefined && readingEntryId <= initial.before) {
-      const entry = readingEntryId as EntryId;
-      const [previous, following] = await Promise.all([
-        conversation.entries({ maxEntryId: (entry - 1) as EntryId, order: "descending" }, 13, undefined, scope.context),
-        conversation.entries({ minEntryId: entry, maxEntryId: initial.before, order: "ascending" }, 38, undefined, scope.context),
-      ]);
-      if (following.items.some(({ id }) => id === entry)) {
-        const preceding = previous.items.slice(0, 12).reverse();
-        const before = previous.items[12]?.id
-          ?? (previous.next === undefined ? undefined : ((preceding[0]?.id ?? entry) - 1) as EntryId);
-        transcript.merge({ ...initial, before, entries: [...preceding, ...following.items] });
-      }
-    }
+    if (readingEntryId !== undefined) await includeEntry(initial, readingEntryId);
     const first = transcript.merge(initial);
     await Promise.all([readCompletions(first), readRunTiming(first)]);
     ready = true;
@@ -246,6 +250,15 @@ export async function watchConversation(
       stopped = true;
       scope.cancel();
       for (const stop of detach) stop();
+    },
+    async reveal(entryId) {
+      if (!stopped && nativeView && !latest?.items.some(item => item.kind === "entry" && item.entry.id === entryId)) {
+        await includeEntry(currentView(nativeView), entryId);
+        if (!stopped) publish(transcript.merge(currentView(nativeView)));
+      }
+      if (stopped || !latest?.items.some(item => item.kind === "entry" && item.entry.id === entryId)) {
+        throw new Error("This message is no longer available in the conversation.");
+      }
     },
     async loadEarlier() {
       if (stopped) return;

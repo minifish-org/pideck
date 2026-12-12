@@ -1,16 +1,17 @@
 import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import type { KeyboardEvent as ReactKeyboardEvent, MouseEvent as ReactMouseEvent } from 'react';
-import type { DesktopNavigation, MenuAction, Selection, Session, SessionBranch } from '../shared/api';
-import { Chat, EmptyScene } from './Chat';
+import type { DesktopNavigation, FileLocation, MenuAction, SearchMode, Selection, Session, SessionBranch } from '../shared/api';
+import { Chat, EmptyScene, type ChatHandle } from './Chat';
+import type { ReviewSelection } from './ChatMessage';
+import { emptyFinder, WorkspaceSearch, type FinderState } from './WorkspaceSearch';
+import { SearchNavigation, targetKey, type SearchPosition } from './SearchNavigation';
 import { readableError } from './conversation';
 import { Icon } from './Icons';
 import { SessionName } from './SessionName';
 import { SessionSearch } from './SessionSearch';
-import { SessionDetails } from './SessionDetails';
 import { NavigationMenu } from './NavigationMenu';
 import type { NavigationMenuTarget } from './NavigationMenu';
 import { sessionTree } from './session-tree';
-import { SettingsDialog } from './Settings';
 import { activityLabels, useSessionActivity } from './session-activity';
 import { useModalOpen } from './modal-visibility';
 import { WorkspaceDivider } from './WorkspaceDivider';
@@ -22,6 +23,8 @@ import { createWorkspace } from '../ui/workspace';
 
 const ReviewPanel = lazy(() => import('./ReviewPanel').then(({ ReviewPanel }) => ({ default: ReviewPanel })));
 const TerminalPanel = lazy(() => import('./TerminalPanel').then(({ TerminalPanel }) => ({ default: TerminalPanel })));
+const SettingsDialog = lazy(() => import('./Settings').then(({ SettingsDialog }) => ({ default: SettingsDialog })));
+const SessionDetails = lazy(() => import('./SessionDetails').then(({ SessionDetails }) => ({ default: SessionDetails })));
 const splitWorkspaceWidth = 780;
 // Switch the project tree to a drawer before its 208px dock would displace chat.
 const compactNavigationQuery = `(max-width: ${splitWorkspaceWidth + 208}px)`;
@@ -30,7 +33,7 @@ const activityIcons = { running: 'spinner', finished: 'check', attention: 'alert
 type Removal = { projectId: string; sessionId?: string };
 type RemovalCheck = { target: Removal; trigger: HTMLButtonElement; error: string };
 type RenameTarget = Selection & { source: 'titlebar' | 'sidebar' };
-type Review = { projectId: string; visible: boolean; sessionId?: string; path?: string; patch?: string; line?: number; selection?: number };
+type Review = ReviewSelection & { projectId: string; visible: boolean; sessionId?: string; selection?: number };
 
 function closePopovers() {
   document.querySelectorAll<HTMLElement>('[popover]:popover-open').forEach((panel) => panel.hidePopover());
@@ -85,6 +88,10 @@ function Desktop({ initialDrafts }: { initialDrafts: Awaited<ReturnType<typeof o
   const reviewOpener = useRef<HTMLElement | null>(null);
   const [settings, setSettings] = useState<{ provider?: string; trigger?: HTMLButtonElement }>();
   const [searching, setSearching] = useState(false);
+  const chat = useRef<ChatHandle>(null);
+  const [finder, setFinder] = useState<FinderState>();
+  const [matches, setMatches] = useState<SearchPosition>();
+  const previousFind = useRef<FinderState | undefined>(undefined);
   const [navigationMenu, setNavigationMenu] = useState<NavigationMenuTarget>();
   const [sessionDetails, setSessionDetails] = useState<{ selection: Selection; name: string; trigger: HTMLButtonElement }>();
   const closeNavigationMenu = useCallback(() => setNavigationMenu(undefined), []);
@@ -103,6 +110,11 @@ function Desktop({ initialDrafts }: { initialDrafts: Awaited<ReturnType<typeof o
     || (showNavigation && isExpanded(item.id)))
     .map(({ id }) => id).join(',');
   const sessionId = session?.id;
+  useLayoutEffect(() => {
+    previousFind.current = undefined;
+    setFinder(undefined);
+    setMatches(undefined);
+  }, [projectId, sessionId]);
   const blockingBranches = removalBlock?.branches.map(branch => {
     const current = sessionLists[removalBlock.target.projectId]?.find(({ id }) => id === branch.id);
     return { id: branch.id, title: current?.title ?? branch.title, ready: Boolean(current) };
@@ -286,14 +298,18 @@ function Desktop({ initialDrafts }: { initialDrafts: Awaited<ReturnType<typeof o
     setReview((current) => current?.visible ? { ...current, visible: false } : current);
   }
 
-  const openReview = useCallback(({ path, patch, line }: { path?: string; patch?: string; line?: number }) => {
-    if (!projectId || !sessionId || removed.projects.has(projectId) || removed.sessions.has(sessionId)) return;
-    reviewOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const openReview = useCallback((target: ReviewSelection) => {
+    if (!projectId || removed.projects.has(projectId) || sessionId && removed.sessions.has(sessionId)) return;
+    if (!document.activeElement?.closest('#review-panel')) {
+      reviewOpener.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    }
     hideTerminal(projectId);
-    setReview((current) => ({ projectId, visible: true, sessionId, path, patch, line, selection: (current?.selection ?? 0) + 1 }));
+    setMatches(current => current?.search.mode === 'code' ? undefined : current);
+    setReview((current) => ({ projectId, visible: true, sessionId, ...target, selection: (current?.selection ?? 0) + 1 }));
   }, [hideTerminal, projectId, sessionId]);
   const selectWorkingTreeFile = useCallback((path: string) => {
-    setReview(current => current && (current.patch || current.line !== undefined)
+    setMatches(current => current?.search.mode === 'code' ? undefined : current);
+    setReview(current => current && (current.patch || current.line !== undefined || current.view || current.path !== undefined && current.path !== path)
       ? { projectId: current.projectId, visible: current.visible, path } : current);
   }, []);
   const refreshReview = useCallback(() => setReviewVersion((current) => current + 1), []);
@@ -563,9 +579,11 @@ function Desktop({ initialDrafts }: { initialDrafts: Awaited<ReturnType<typeof o
   }
 
   function closeReview() {
+    const closingFocus = document.activeElement;
+    const opener = reviewOpener.current;
     hideReview();
     requestAnimationFrame(() => {
-      const opener = reviewOpener.current;
+      if (document.activeElement !== closingFocus && document.activeElement !== document.body) return;
       if (opener?.isConnected && opener !== document.body && !opener.closest('[hidden], [inert]')) opener.focus();
       else (document.getElementById('toggle-review') ?? document.getElementById('prompt'))?.focus();
     });
@@ -589,6 +607,45 @@ function Desktop({ initialDrafts }: { initialDrafts: Awaited<ReturnType<typeof o
       setFocusWorkspace(projectId);
     } else document.getElementById('prompt')?.focus();
   }
+
+  function openFinder(mode?: SearchMode) {
+    if (!canUseWorkspace) return;
+    closePopovers();
+    closeDrawer();
+    setNavigationMenu(undefined);
+    const previous = previousFind.current;
+    setFinder(previous && (!mode || mode === previous.mode) ? previous : { ...emptyFinder, mode: mode ?? 'files' });
+  }
+
+  function insertReferences(locations: FileLocation[], search?: FinderState) {
+    if (search) {
+      previousFind.current = search;
+      setFinder(undefined);
+    }
+    if (!chat.current) {
+      setError('Open a conversation or draft before adding a reference.');
+      return;
+    }
+    chat.current.insertReferences(locations);
+    focusComposer();
+  }
+
+  function showMatch(position: SearchPosition) {
+    if (!project) return;
+    const hit = position.targets[position.index]!;
+    const search = { ...position.search, active: targetKey(hit) };
+    previousFind.current = search;
+    setFinder(undefined);
+    if ('messageId' in hit) {
+      revealConversation(project.id);
+      chat.current?.reveal(hit);
+    } else openReview({ ...hit, view: 'file' });
+    setMatches(search.mode === 'files' ? undefined : { ...position, search });
+  }
+
+  const searchNavigation = matches && <SearchNavigation position={matches}
+    onStep={index => showMatch({ ...matches, index })} onReturn={() => setFinder(matches.search)}
+    onClose={() => setMatches(undefined)} />;
 
   function openSessionSearch() {
     if (!projects?.length) return;
@@ -647,6 +704,9 @@ function Desktop({ initialDrafts }: { initialDrafts: Awaited<ReturnType<typeof o
     switch (action) {
       case 'open-project': void openProject(); break;
       case 'search-sessions': openSessionSearch(); break;
+      case 'find-file': openFinder('files'); break;
+      case 'find-code': openFinder('code'); break;
+      case 'find-message': openFinder('chat'); break;
       case 'new-session': openSessionDraft(); break;
       case 'settings': setSettings({}); break;
       case 'toggle-navigation': if (project) toggleNavigation(); break;
@@ -656,7 +716,7 @@ function Desktop({ initialDrafts }: { initialDrafts: Awaited<ReturnType<typeof o
     }
   }
 
-  const modalOpen = Boolean(settings || searching);
+  const modalOpen = Boolean(settings || searching || finder);
   useEffect(() => {
     const context = { projectId, sessionId, viewing: Boolean(sessionId && !toolsOverlay && !drawerOpen && !nativeModalOpen) };
     void api.invoke('desktop:context', context).catch(() => {});
@@ -672,13 +732,17 @@ function Desktop({ initialDrafts }: { initialDrafts: Awaited<ReturnType<typeof o
       const inTerminal = event.target instanceof Element && Boolean(event.target.closest('.xterm'));
       if (!isMac && inTerminal && !event.shiftKey && event.code !== 'Backquote') return;
       let action: MenuAction;
-      if (event.shiftKey && key === 'b') action = 'toggle-navigation';
+      if (event.isComposing || event.keyCode === 229) return;
+      if (event.shiftKey && key === 'f') action = 'find-code';
+      else if (event.shiftKey && key === 'b') action = 'toggle-navigation';
       else if (event.shiftKey && key === 'd') action = 'toggle-review';
       else if (isMac ? event.shiftKey && key === 't' : !event.shiftKey && event.code === 'Backquote') action = 'toggle-terminal';
       else if (event.shiftKey) return;
       else if (key === 'o') action = 'open-project';
       else if (key === 'n') action = 'new-session';
       else if (key === 'k') action = 'search-sessions';
+      else if (key === 'p') action = 'find-file';
+      else if (key === 'f') action = 'find-message';
       else if (key === ',') action = 'settings';
       else if (key === 'l') action = 'focus-composer';
       else return;
@@ -741,6 +805,9 @@ function Desktop({ initialDrafts }: { initialDrafts: Awaited<ReturnType<typeof o
                 : <span className="workspace-title-current" title={project.directory}>{project.name}</span>}
             </div>}
           </div>
+          {project && <button className="icon-button" id="find-workspace" type="button" title={`Find in workspace (${modifier}P)`}
+            aria-label="Find in workspace" aria-haspopup="dialog" disabled={!canUseWorkspace} onClick={() => openFinder()}>
+            <Icon name="search" /></button>}
           {panelControls}
         </div>
       </header>
@@ -924,7 +991,9 @@ function Desktop({ initialDrafts }: { initialDrafts: Awaited<ReturnType<typeof o
                         </button>
                       </EmptyScene>
                 : sessions
-                  ? <Chat key={`${project.id}/${draftId}/${resultNavigation}`} project={project} session={session} models={models}
+                  ? <Chat ref={chat} onFind={openFinder} key={`${project.id}/${draftId}/${resultNavigation}`} project={project} session={session} models={models}
+                      search={matches?.search.mode === 'chat' && !toolsOverlay ? matches.search : undefined}
+                      searchNavigation={matches?.search.mode === 'chat' && !toolsOverlay && searchNavigation}
                       modelsReady={modelsReady} modelsError={modelsError} defaultModel={preferences.model}
                       savedConnectionsPending={savedConnectionsPending} onLoadSavedModels={loadSavedModels}
                       draft={draft} updateDraft={updateActiveDraft}
@@ -946,6 +1015,9 @@ function Desktop({ initialDrafts }: { initialDrafts: Awaited<ReturnType<typeof o
             <div className="workspace-tools" id="workspace-tools" hidden={!toolsOpen} data-docked={toolsDocked || undefined}>
               {project && activeReview && <Suspense key={`review:${project.id}`} fallback={reviewOpen && <div className="panel-loading panel-loading--review" role="status">Opening review…</div>}>
                 <ReviewPanel project={project} visible={reviewOpen} overlay={reviewOverlaysChat} selectedPath={activeReview.path} selectedPatch={activeReview.patch} selectedLine={activeReview.line}
+                  selectedEndLine={activeReview.endLine} selectedView={activeReview.view} onReference={file => insertReferences([file])}
+                  searchNavigation={reviewOpen && matches?.search.mode === 'code' && searchNavigation}
+                  onView={(target, view) => openReview({ ...target, view })}
                   onSelectWorkingTreeFile={selectWorkingTreeFile}
                   rememberedPath={preferences.reviewPaths[project.id]} onRememberPath={rememberReviewPath}
                   refreshVersion={reviewVersion} selectionVersion={activeReview.selection} onClose={closeReview} />
@@ -968,11 +1040,17 @@ function Desktop({ initialDrafts }: { initialDrafts: Awaited<ReturnType<typeof o
           setNavigationMenu(undefined);
           void remove(navigationMenu.selection, navigationMenu.trigger);
         }} />}
-      {sessionDetails && <SessionDetails {...sessionDetails} onClose={() => setSessionDetails(undefined)} />}
+      {sessionDetails && <Suspense fallback={null}>
+        <SessionDetails {...sessionDetails} onClose={() => setSessionDetails(undefined)} />
+      </Suspense>}
+      {finder && project && <WorkspaceSearch project={project} session={session} initial={finder} onClose={() => setFinder(undefined)}
+        onChoose={showMatch} onInsert={insertReferences} />}
       {searching && projects && <SessionSearch projects={projects} sessions={sessionLists} errors={sessionErrors}
         onSelect={openSearchResult} onRetry={() => refreshSessions(current => current + 1)} onClose={() => setSearching(false)} />}
-      {settings && <SettingsDialog initialProvider={settings.provider} trigger={settings.trigger} onClose={() => setSettings(undefined)}
-        onModelsChanged={() => refreshModels((current) => current + 1)} />}
+      {settings && <Suspense fallback={null}>
+        <SettingsDialog initialProvider={settings.provider} trigger={settings.trigger} onClose={() => setSettings(undefined)}
+          onModelsChanged={() => refreshModels((current) => current + 1)} />
+      </Suspense>}
     </div>
   );
 }

@@ -4,7 +4,7 @@ Pideck is a local coding workspace powered by Pi Durable. Open a project in the 
 
 ## Install and requirements
 
-Download versioned builds from [GitHub Releases](https://github.com/minifish-org/pideck/releases). The v0.1.20 download targets macOS 14 or later on Apple Silicon (arm64). It is ad-hoc signed, without Developer ID signing or Apple notarization. macOS may refuse to open a downloaded build. Do not disable Gatekeeper or other system protections to install it; building from source is available below.
+Download [Pideck for Apple Silicon](https://github.com/minifish-org/pideck/releases/latest) on macOS 14 or later. Open the DMG, drag Pideck to Applications, and launch it from there. Starting with v0.1.21, the app and disk image are signed with Developer ID Application and notarized by Apple. The ZIP contains the same app with its notarization ticket attached. Each [release](https://github.com/minifish-org/pideck/releases) includes SHA-256 checksums and build details.
 
 Install Git and keep it on `PATH` for change review. Windows also needs [Git for Windows](https://gitforwindows.org/) with Git Bash for the agent's `bash` tool; PowerShell alone does not provide that tool. Packaged builds include their own Node.js, npm, npx, and Playwright CLI, so a separate Node.js installation is unnecessary for normal packaged use. The first browser task needs an internet connection to obtain Playwright's matching browser and FFmpeg directly from their upstream download services; later tasks reuse the application-data cache.
 
@@ -87,15 +87,51 @@ Use **Remove** in Pideck to remove a session or project and its associated saved
 
 Keep screenshots, browser storage, logs, `.env` files, `provider-credentials.json`, and exported conversations out of public bug reports and source commits. See [SECURITY.md](SECURITY.md) for reporting sensitive issues.
 
+## Find and reference code
+
+Use the magnifier in the title bar or choose a search from **View**. The sidebar magnifier (⌘/Ctrl+K) still searches all session titles and project names.
+
+| Scope | Shortcut | What to enter |
+| --- | --- | --- |
+| Files | ⌘/Ctrl+P | A path, part of a filename, or an abbreviation such as `rvp` for `ReviewPanel.tsx`. Append `:42` or `:42-57` to select lines. |
+| Code | ⌘/Ctrl+Shift+F | Literal text in working files. Use **Match case** or **Filter by path** to narrow the results. |
+| Conversation | ⌘/Ctrl+F | Words in this session's saved prompts and replies. Leave the field empty to browse recent prompts. |
+
+Select **Changes** in Files or Code to search the working copies of files listed in Git Changes, including untracked files. A code match can be anywhere in a changed file. Use **Filter by path** to narrow a code search to a directory, extension or other part of the path.
+
+Move with ↑/↓ and press Enter to open a file or jump to a message. For code and conversation searches, use ⌘/Ctrl+G and ⌘/Ctrl+Shift+G to move between results, or click the search term to return to the list. Reopen the title-bar search to return to your last selection in this session.
+
+Conversation search includes older messages outside the loaded view and inherited messages in a branch. Searching leaves the live conversation attached. Drafts, queued messages, thinking and tool output are excluded.
+
+**Add to prompt** (⌘/Ctrl+Enter) inserts a relative path into the current draft or queue edit. You can also type `@` in the composer and complete a filename with Tab or Enter. Esc dismisses suggestions. In **Changes**, use **Full file** to see surrounding code, select line numbers, then copy a reference or add it to your prompt. For example, `@src/login.ts#L42-L57` refers to lines 42 through 57. Names with spaces use quotes. A selection that includes deleted lines references only the path.
+
+To compare several locations, press Shift+Enter or Shift-click each result. You can change queries and switch between Files and Code while collecting references. Click a selected reference to remove it. **Add to prompt** inserts the set in selection order as a single edit. Closing the search discards uninserted selections.
+
+References are editable text. Inserting one makes no model request and does not attach file contents. Once you send the message the model can use its normal coding tools to inspect the file. Click a reference in a sent prompt to read the current file. Files and line numbers may have changed since the message was sent.
+
+A path in the first message can appear in the automatic session title and in background notifications. Rename the session if you want a different title.
+
+Search runs in the local workspace host without a separate index. Git projects include tracked files and non-ignored untracked files under the selected folder. Plain folders skip hidden entries, nested Git repositories and common build and dependency directories. Search skips symlinks and Pideck's credential file. Code search uses the same 1 MB UTF-8 limit as preview.
+
+Results show up to 80 files, matching lines or messages. **Partial results** means a limit was reached. A search checks up to 6,000 candidate paths and reads up to 64 MiB of file data. In plain folders discovery stops after 30,000 entries. Narrow the query or path to reduce large searches. Conversation search checks up to the most recent 4,096 Durable entries, including entries used internally for tools and other events.
+
 ## Browser tools
 
 Packaged Pideck includes a fixed standalone Node.js runtime with npm and npx, the complete Playwright CLI, and its matching browser installer. It does not redistribute Chrome for Testing or FFmpeg. At first use, the installer obtains these directly from the upstream service into Pideck's application-data cache; those upstream terms apply. Preparation needs an internet connection and may take time. The browser tool then uses that matching installation rather than a system Node installation or your normal browser cache. Exact versions and resource paths are recorded in `resources/automation/manifest.json` (inside `Contents/Resources/` on macOS), with the bundled tools' licenses and notices alongside the resources. [Browser distribution](docs/BROWSER_DISTRIBUTION.md) records the redistribution boundary and compatibility checks. Each conversation's browser data is separate from your normal browser profile. Playwright CLI remains available through the agent's existing `bash` tool, including its normal headed/headless browser, screenshot, snapshot, tracing, and scripting capabilities.
+
+## Keyboard shortcuts
 
 | Action | Shortcut |
 | --- | --- |
 | Open folder | ⌘/Ctrl+O |
 | New session | ⌘/Ctrl+N |
 | Search sessions | ⌘/Ctrl+K |
+| Find file | ⌘/Ctrl+P |
+| Find in project | ⌘/Ctrl+Shift+F |
+| Find in conversation | ⌘/Ctrl+F |
+| Next or previous match | ⌘/Ctrl+G or ⌘/Ctrl+Shift+G |
+| Insert the selected file or code result into the prompt | ⌘/Ctrl+Enter |
+| Select or deselect a reference in Files or Code | Shift+Enter |
 | Open model providers | ⌘/Ctrl+, |
 | Toggle navigation | ⌘/Ctrl+Shift+B |
 | Toggle review | ⌘/Ctrl+Shift+D |
@@ -105,9 +141,11 @@ Packaged Pideck includes a fixed standalone Node.js runtime with npm and npx, th
 | Open a sidebar row's menu | Shift+F10 or the context-menu key |
 | Request removal of a sidebar row | Delete or Backspace while the row has focus |
 
+## Updates
+
 On macOS, Pideck checks for updates in the background at launch and on Sparkle's regular schedule while running. **Check for Updates…** starts a manual check from the Pideck menu, where you can also cancel it. Choose **Show Software Update…** in the same menu to bring an open update window forward. Choose **Install Update** once to download, verify, install and restart automatically; no second installation click is needed after the download. Pideck still asks before interrupting active AI work or terminal shells with possible running commands or unfinished input. Shells that Pideck can verify are idle close as part of the restart. If you defer the restart, the menu becomes **Restart and Update…**. Restarting preserves projects, sessions, drafts and held queue edits. Windows and Linux builds link to the release page when an update is available.
 
-The first updater-enabled macOS build must be installed once manually: v0.1.1 and earlier contain no installer. Later updater-enabled releases use Sparkle with a public update-verification key embedded in the app. Both the update feed and archives require Ed25519 signatures; invalid or unsigned updates fail closed. This supports the current ad-hoc application signature without bypassing system protections or obtaining an Apple certificate. This does not add Apple notarization or remove first-install restrictions.
+Install the latest version manually if you have v0.1.1 or earlier. Later releases use Sparkle with a public update-verification key embedded in the app. Pideck keeps the same key across the transition to Developer ID signing. Sparkle requires valid Ed25519 signatures on both the update feed and the ZIP. These checks are independent of macOS code signing and notarization.
 
 ## Verify and package
 

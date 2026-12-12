@@ -1,6 +1,10 @@
-import { useCallback, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import type { ReactNode } from 'react';
-import type { ChatGap, ChatView, Commands, ImageInput, ModelOption, Project, Session, SessionActivity, Thinking } from '../shared/api';
+import { useCallback, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import type { ReactNode, Ref } from 'react';
+import { AtSign } from 'lucide-react';
+import type { ChatGap, ChatView, Commands, FileLocation, ImageInput, MessageHit, ModelOption, Project, SearchMode, Session, SessionActivity, Thinking } from '../shared/api';
+import { useFileMentions } from './FileMentions';
+import type { FinderState } from './WorkspaceSearch';
+import { literalPattern } from '../shared/file-location';
 import { Icon } from './Icons';
 import { ImageBlock } from './ChatImage';
 import { Message, type ReviewSelection } from './ChatMessage';
@@ -84,8 +88,48 @@ function sameGap(left: ChatGap, right: ChatGap) {
   return left.after === right.after && left.upTo === right.upTo;
 }
 
-export function Chat({ project, session, activityReceipt, models, modelsReady, modelsError, savedConnectionsPending, defaultModel, draft, updateDraft,
+type JumpTarget = Pick<MessageHit, 'entryId' | 'messageId'>;
+export type ChatHandle = { insertReferences: (locations: FileLocation[]) => void; reveal: (hit: JumpTarget) => void };
+
+// Highlight rendered text without rewriting Markdown, changing copied text
+// or expanding tool cards. A match in Markdown syntax still opens the message.
+function highlightMatch(entry: HTMLElement, search?: FinderState) {
+  CSS.highlights.delete('conversation-match');
+  if (!search?.query) return;
+  const pattern = literalPattern(search.query, search.matchCase);
+  const walker = document.createTreeWalker(entry.querySelector('.message-content')!, NodeFilter.SHOW_TEXT);
+  // A single prompt can span text nodes, file references and inline markup.
+  const nodes: Text[] = [];
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    if (node.parentElement?.closest('.tool-card, .thinking, button:not(.message-reference)')) continue;
+    nodes.push(node as Text);
+  }
+  const match = pattern.exec(nodes.map(node => node.data).join(''));
+  if (!match) return;
+  const range = new Range();
+  const end = match.index + match[0].length;
+  let offset = 0;
+  for (const node of nodes) {
+    const next = offset + node.length;
+    if (offset <= match.index && match.index < next) range.setStart(node, match.index - offset);
+    if (end <= next) {
+      range.setEnd(node, end - offset);
+      break;
+    }
+    offset = next;
+  }
+  const bounds = range.getBoundingClientRect();
+  if (!bounds.height) return;
+  CSS.highlights.set('conversation-match', new Highlight(range));
+  return bounds;
+}
+
+export function Chat({ ref, onFind, search, searchNavigation, project, session, activityReceipt, models, modelsReady, modelsError, savedConnectionsPending, defaultModel, draft, updateDraft,
   readingPosition, onReadingPosition, onModelChosen, onSettings, onRetryModels, onLoadSavedModels, onReview, onWorkspaceChange, onSent, onStarted, onFork }: {
+  ref: Ref<ChatHandle>;
+  onFind: (mode: SearchMode) => void;
+  search?: FinderState;
+  searchNavigation: ReactNode;
   project: Project;
   session?: Session;
   activityReceipt?: SessionActivity;
@@ -185,6 +229,35 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
     updateDraft((current) => ({ ...current, ...patch }));
   }
 
+  const changeText = (value: string) => updateDraft(current => editDraftText(current, value, queueEdit?.id));
+  const mentions = useFileMentions(project.id, textarea, queueEdit?.text ?? text, inputReadOnly, changeText,
+    error => update({ error }));
+  const [jump, setJump] = useState<JumpTarget>();
+  const needsHistory = Boolean(jump && !view?.messages.some(message => message.id === jump.messageId));
+  useImperativeHandle(ref, () => ({
+    insertReferences: locations => mentions.insert(locations),
+    reveal: hit => {
+      setHistoryError(undefined);
+      setJump(hit);
+    },
+  }));
+
+  useEffect(() => {
+    if (!jump || !needsHistory || !search || !selection || !watchId || !connected) return;
+    let active = true;
+    void window.pideck.invoke('chat:reveal', { ...selection, subscriptionId: watchId, entryId: jump.entryId }).catch(cause => {
+      if (!active) return;
+      setJump(undefined);
+      update({ error: readableError(cause) });
+    });
+    return () => { active = false; };
+  }, [jump, needsHistory, search, selection, watchId, connected]);
+
+  useLayoutEffect(() => {
+    if (!search) setJump(undefined);
+    return () => { CSS.highlights.delete('conversation-match'); };
+  }, [search]);
+
   useLayoutEffect(() => {
     if (queueEdit) textarea.current?.focus({ preventScroll: true });
   }, [queueEdit?.id]);
@@ -281,6 +354,29 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
     if (!readingHistory && anchor && view === anchor.view) historyAnchor.current = undefined;
     if (pinned.current) element.scrollTop = element.scrollHeight;
   }, [onReadingPosition, readingHistory, view, watchId]);
+
+  useLayoutEffect(() => {
+    const element = scroll.current;
+    if (!jump || !element) return;
+    const entry = element.querySelector<HTMLElement>(`[data-message-id="${CSS.escape(jump.messageId)}"]`);
+    if (!entry) return;
+    historyAnchor.current = undefined;
+    pinned.current = false;
+    const match = highlightMatch(entry, search);
+    const bounds = entry.getBoundingClientRect();
+    const top = match && bounds.height > element.clientHeight - 40 ? match.top - element.clientHeight / 3 : bounds.top - 20;
+    element.scrollTop += top - element.getBoundingClientRect().top;
+    pinned.current = element.scrollHeight - element.scrollTop - element.clientHeight < 48;
+    setJumpVisible(!pinned.current);
+    currentPosition.current = pinned.current ? undefined : visibleReadingPosition(element);
+    onReadingPosition(currentPosition.current);
+    entry.tabIndex = -1;
+    if (!document.activeElement?.closest('.search-navigation')) entry.focus({ preventScroll: true });
+    if (!match && !window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      entry.animate([{ backgroundColor: 'var(--bgColor-accent-muted)' }, { backgroundColor: 'transparent' }], { duration: 1800 });
+    }
+    setJump(undefined);
+  }, [jump, onReadingPosition, search, view]);
 
   useLayoutEffect(() => {
     if (!scroll.current || !thread.current) return;
@@ -411,6 +507,7 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
 
   return (
     <main className={`chat${empty ? ' chat--empty' : ''}`} aria-label="Conversation">
+      {searchNavigation}
       {!connected && (
         <div className={`notice ${connectionError ? '' : 'notice--info'}`} role={connectionError ? 'alert' : 'status'}>
           <Icon name={connectionError ? 'alert' : 'chat'} />
@@ -440,6 +537,12 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
           <div className="chat-welcome">
             <h1>What would you like to work on?</h1>
             <p>{setupRequired ? 'Connect a model provider to send your first message.' : 'Ask about the codebase or describe a change.'}</p>
+            <div className="welcome-shortcuts">
+              <button type="button" onClick={() => onFind('files')}><Icon name="file" />Find file
+                <kbd>{window.pideck.platform === 'darwin' ? '⌘P' : 'Ctrl+P'}</kbd></button>
+              <button type="button" onClick={() => onFind('code')}><Icon name="code" />Search code
+                <kbd>{window.pideck.platform === 'darwin' ? '⌘⇧F' : 'Ctrl+Shift+F'}</kbd></button>
+            </div>
           </div>
         ) : hasMessages || view?.error || historyError ? (
           <div className="chat-thread" ref={thread}>
@@ -512,14 +615,20 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
               </div>
             ))}
           </div>}
-          <textarea ref={textarea} id="prompt" value={queueEdit?.text ?? text} maxLength={draftTextLimit(queueEdit?.text ?? text)} rows={2}
+          {mentions.panel}
+          <textarea ref={textarea} id="prompt" {...mentions.attributes} value={queueEdit?.text ?? text} maxLength={draftTextLimit(queueEdit?.text ?? text)} rows={2}
             aria-label={queueEdit ? 'Edit queued message' : 'Message Pideck'} readOnly={inputReadOnly}
             placeholder={queueEdit ? queueEdit.loading ? 'Opening queued message…' : 'Edit queued message…' : queueing ? 'Write a follow-up…' : 'Message Pideck…'}
+            onBlur={mentions.dismiss}
+            onClick={mentions.dismiss}
             onChange={event => {
-              const value = event.currentTarget.value;
-              updateDraft(current => editDraftText(current, value, queueEdit?.id));
+              changeText(event.currentTarget.value);
+              if (!(event.nativeEvent as InputEvent).isComposing) mentions.detect(event.currentTarget);
             }}
+            onCompositionEnd={event => mentions.detect(event.currentTarget)}
             onKeyDown={(event) => {
+              if (mentions.keyDown(event) || event.nativeEvent.isComposing || event.keyCode === 229) return;
+              if (['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) mentions.dismiss();
               if (queueEdit && event.key === 'Escape' && !event.nativeEvent.isComposing) {
                 event.preventDefault();
                 event.stopPropagation();
@@ -528,7 +637,7 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
               }
               if (event.key === 'Enter' && !event.shiftKey && !event.nativeEvent.isComposing && event.keyCode !== 229) {
                 event.preventDefault();
-                form.current?.requestSubmit();
+                if (!event.repeat) form.current?.requestSubmit();
               }
             }}
             onPaste={(event) => {
@@ -548,6 +657,9 @@ export function Chat({ project, session, activityReceipt, models, modelsReady, m
             }} />
           <div className="composer-controls">
             <div className="composer-models">
+              <button className="icon-button composer-attach" type="button" title="Reference a project file (@)"
+                aria-label="Reference a project file" disabled={inputReadOnly} onClick={() => mentions.insert()}>
+                <AtSign size={16} aria-hidden="true" /></button>
               {queueEdit ? <span className="queue-edit-label" role="img" aria-label={queueEdit.hasImages ? 'Editing queued message with images' : 'Editing queued message'}
                 title={`Editing queued message${queueEdit.hasImages ? ' · existing image attachments are kept' : ''}`}>
                 <Icon name="edit" width={14} height={14} />{queueEdit.hasImages && <Icon name="picture" width={14} height={14} />}

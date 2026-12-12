@@ -230,6 +230,19 @@
 .workspace-layout svg { position: absolute; inset-inline-end: 8px; inset-block-start: 10px; color: var(--fgColor-muted); pointer-events: none; }
 
 .workspace-review-scroll { flex: 1 1 auto; min-height: 0; overflow: auto; background: var(--diff-surface); }
+.review-actions {
+  display: flex; align-items: center; gap: 2px; flex: none; margin-top: auto;
+  padding: 5px 8px; border-top: 1px solid var(--borderColor-muted); background: var(--panel-bgColor);
+}
+.review-actions .workspace-action { display: inline-flex; align-items: center; gap: 6px; }
+.review-actions span {
+  flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  font: 11px var(--mono); color: var(--fgColor-muted); text-align: right; margin-right: 4px;
+}
+@container review (max-width: 355px) {
+  .review-actions .workspace-action { padding-inline: 4px; }
+  .review-actions .workspace-action svg { display: none; }
+}
 
 .workspace-diff {
   display: block;

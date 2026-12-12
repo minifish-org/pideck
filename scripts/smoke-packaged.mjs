@@ -416,7 +416,7 @@ try {
       writeFile(join(shellProfile, ".zshrc"), "PROMPT='PIDECK_SMOKE> '\n"),
     ]);
   }
-  modelServer = await openSmokeProvider();
+  modelServer = await openSmokeProvider({ holdFirstReply: true });
   const git = (...args) => execFileSync("git", args, { cwd: project, stdio: "pipe" });
   git("init");
   await writeFile(join(project, "example.ts"), "export const result = 'before';\n");
@@ -457,7 +457,8 @@ try {
     return {
       sections: menu.items.map(item => item.label.replace("&", "")),
       roles: menu.items.flatMap(item => item.submenu.items.map(child => child.role?.toLowerCase()).filter(Boolean)),
-      workspaceItemsEnabled: ["new-session", "search-sessions", "toggle-review", "toggle-terminal", "focus-composer"].some(id => menu.getMenuItemById(id).enabled),
+      workspaceItemsEnabled: ["new-session", "search-sessions", "find-file", "find-code", "find-message",
+        "toggle-review", "toggle-terminal", "focus-composer"].some(id => menu.getMenuItemById(id).enabled),
     };
   });
   assert.deepEqual(nativeMenu.sections, process.platform === "darwin" ? ["Pideck", "File", "Edit", "View", "Window"] : ["File", "Edit", "View"]);
@@ -511,6 +512,41 @@ try {
   await assert.rejects(command("chat:watch", { projectId, sessionId: crypto.randomUUID(), subscriptionId: crypto.randomUUID() }), /Session not found/);
 
   const prompt = page.getByRole("textbox", { name: "Message Pideck" });
+  const finder = page.getByRole("dialog", { name: "Find in workspace" });
+  const searchInput = finder.getByRole("combobox");
+  const searchScope = { projectId, requestId: randomUUID(), mode: "files", query: "example", matchCase: false };
+  await assert.rejects(command("search:query", { ...searchScope, projectId: randomUUID() }), /project/i);
+  await assert.rejects(command("search:query", { ...searchScope, mode: "chat", sessionId: randomUUID() }), /Session not found/);
+  await clickNativeMenu(app, "find-file");
+  await finder.getByRole("button", { name: "Changed files only" }).click();
+  await finder.getByRole("option").filter({ hasText: "long-change.ts" }).waitFor();
+  assert.equal(await finder.getByRole("option").filter({ hasText: "example.ts" }).count(), 0);
+  await finder.getByRole("button", { name: "Changed files only" }).click();
+  await searchInput.fill("example:1");
+  await finder.getByRole("option").filter({ hasText: "example.ts" }).waitFor();
+  await searchInput.press("Enter");
+  await page.locator('[data-file-preview="example.ts"] [data-selected-line]').first().waitFor();
+  await page.locator('#review-panel').getByRole('button', { name: 'Add to prompt' }).click();
+  assert.equal(await prompt.inputValue(), "@example.ts#L1 ");
+  await page.getByRole("button", { name: "Changes", exact: true }).click();
+  await prompt.fill("Inspect @long-change");
+  await page.getByRole("listbox", { name: "File suggestions" }).getByRole("option").first().waitFor();
+  await prompt.press("Enter");
+  assert.equal(await prompt.inputValue(), "Inspect @long-change.ts ");
+  await clickNativeMenu(app, "find-code");
+  await searchInput.fill("workerLine24");
+  await finder.getByRole("option").filter({ hasText: "afterMarker" }).nth(10).waitFor();
+  await searchInput.press("Enter");
+  await page.locator('[data-file-preview="long-change.ts"] [data-selected-line]').first().waitFor();
+  const matches = page.getByRole("navigation", { name: "Matches" });
+  await page.locator('#review-panel').getByText("L25", { exact: true }).waitFor();
+  await matches.getByRole("button", { name: "Previous match" }).click();
+  await matches.getByText("11 / 11", { exact: true }).waitFor();
+  await page.locator('#review-panel').getByText("L250", { exact: true }).waitFor();
+  await matches.getByRole("button", { name: "Dismiss matches" }).click();
+  await page.getByRole("button", { name: "Changes", exact: true }).click();
+  assert.deepEqual(await command("session:list", { projectId }), []);
+  assert.equal(modelServer.userAgents.length, 0, "Searching and inserting references must not send provider requests.");
   const navigation = page.getByRole("complementary", { name: "Workspace navigation" });
   const projectRow = navigation.getByRole("button", { name: "smoke-project", exact: true });
   const projectSessions = navigation.getByRole("list", { name: "smoke-project sessions", exact: true });
@@ -549,7 +585,7 @@ try {
   const providers = page.getByRole("dialog", { name: "Model providers" });
   await providers.waitFor();
   assert.equal(await app.evaluate(async ({ Menu }) => {
-    const ids = ["open-project", "search-sessions", "settings", "new-session", "toggle-review", "toggle-terminal"];
+    const ids = ["open-project", "search-sessions", "find-file", "find-code", "find-message", "settings", "new-session", "toggle-review", "toggle-terminal"];
     const disabled = () => ids.every(id => !Menu.getApplicationMenu().getMenuItemById(id).enabled);
     const deadline = Date.now() + 1000;
     while (!disabled() && Date.now() < deadline) await new Promise(resolve => setTimeout(resolve, 20));
@@ -626,12 +662,21 @@ try {
     await projectRow.waitFor();
   }
 
+  await prompt.fill("Edit @example:1");
+  await page.getByRole("listbox", { name: "File suggestions" }).getByRole("option").first().waitFor();
+  await prompt.press("Tab");
+  await page.keyboard.insertText("and verify it.");
+  const firstPrompt = "Edit @example.ts#L1 and verify it.";
+  assert.equal(await prompt.inputValue(), firstPrompt);
   await page.getByRole("button", { name: "Send", exact: true }).click();
   await page.getByText("Package stream", { exact: true }).waitFor();
+  assert.equal(lastProviderInput(modelServer.requests[0]), firstPrompt, "A file reference must be sent as ordinary prompt text.");
+  assert.ok(!JSON.stringify(modelServer.requests[0]).includes("export const result = 'before'"), "The first request silently attached a file.");
   assert.equal(await page.locator(".chat-entry--assistant > .message-footer").count(), 0);
   assert.equal(await page.locator(".composer-models .model-summary-thinking").count(), 0);
+  modelServer.releaseGate("First reply");
   await page.getByText("Package stream verified with the real coding tools.").waitFor();
-  const sentMessage = page.getByRole("article", { name: "You", exact: true }).filter({ hasText: "Edit example.ts and verify it." });
+  const sentMessage = page.getByRole("article", { name: "You", exact: true }).filter({ hasText: firstPrompt });
   const finalMessage = page.getByRole("article", { name: "Pideck", exact: true })
     .filter({ has: page.getByText("Package stream verified with the real coding tools.", { exact: true }) });
   await finalMessage.locator(".message-footer").waitFor();
@@ -662,7 +707,7 @@ try {
     clipboard.writeText = text => { globalThis.__pideckSmokeCopy.text = text; };
   });
   try {
-    for (const [message, expected] of [[sentMessage, "Edit example.ts and verify it."],
+    for (const [message, expected] of [[sentMessage, firstPrompt],
       [finalMessage, "Package stream verified with the real coding tools."]]) {
       await message.getByRole("button", { name: "Copy message", exact: true }).click();
       await message.getByRole("button", { name: "Message copied", exact: true }).waitFor();
@@ -687,6 +732,18 @@ try {
   assert.equal(sessions.length, 1);
   const [conversation] = sessions;
   const sessionSelection = { projectId, sessionId: conversation.id };
+  await assert.rejects(command("chat:reveal", { ...sessionSelection, entryId: 1, subscriptionId: randomUUID() }), /no longer active/);
+  await clickNativeMenu(app, "find-message");
+  await searchInput.fill(firstPrompt);
+  await finder.getByRole("option").filter({ hasText: firstPrompt }).waitFor();
+  await searchInput.press("Enter");
+  await page.waitForFunction(() => document.activeElement?.classList.contains("chat-entry--user"));
+  assert.equal(await page.evaluate(() => Array.from(CSS.highlights.get("conversation-match") ?? [])[0]?.toString()), firstPrompt);
+  await matches.getByRole("button", { name: "Dismiss matches" }).click();
+  await sentMessage.getByRole("button", { name: "@example.ts#L1", exact: true }).click();
+  await page.locator('[data-file-preview="example.ts"] [data-selected-line]').first().waitFor();
+  await page.locator('[data-file-preview="example.ts"] diffs-container').filter({ hasText: "after" }).first().waitFor();
+  await page.getByRole("button", { name: "Changes", exact: true }).click();
   const usage = await command("session:usage", sessionSelection);
   const azureUsage = usage.find(row => row.kind === "model" && row.name === "azure/gpt-4.1");
   assert.ok(azureUsage?.tokens > 0 && azureUsage.estimatedUsd > 0, "The packaged chat did not record provider usage.");
@@ -695,8 +752,8 @@ try {
   const applicationVersion = await app.evaluate(({ app: electron }) => electron.getVersion());
   assert.ok(modelServer.userAgents.length > 0 && modelServer.userAgents.every(agent => agent?.includes(`Pideck/${applicationVersion}`)),
     "Provider requests did not use the version of the packaged application.");
-  await page.getByRole("button", { name: "Rename session Edit example.ts and verify it.", exact: true }).waitFor();
-  await projectSessions.getByRole("button", { name: "Edit example.ts and verify it.", exact: true }).press("F2");
+  await page.getByRole("button", { name: "Rename session " + firstPrompt, exact: true }).waitFor();
+  await projectSessions.getByRole("button", { name: firstPrompt, exact: true }).press("F2");
   const sessionName = page.getByRole("textbox", { name: "Session name", exact: true });
   await sessionName.fill("Smoke session");
   await sessionName.press("Enter");
@@ -891,9 +948,16 @@ try {
   assert.ok(reviewTop > 800);
   const darkToken = await highlighted.locator('[data-line] span[style]').filter({ hasText: "export" }).first()
     .evaluate(element => getComputedStyle(element).color);
+  const expectReviewPosition = async () => {
+    await page.waitForFunction(top => Math.abs(document.querySelector('#review-panel .workspace-review-scroll')?.scrollTop - top) <= 2, reviewTop)
+      .catch(async error => {
+        const actual = await review.locator(".workspace-review-scroll").evaluate(el => el.scrollTop);
+        throw new Error(`The packaged review moved from ${reviewTop} to ${actual}.`, { cause: error });
+      });
+  };
   await chooseAppearance(app, page, "light");
   assert.equal(await themeLayout.inputValue(), "split");
-  await page.waitForFunction(top => Math.abs(document.querySelector('#review-panel .workspace-review-scroll').scrollTop - top) <= 2, reviewTop);
+  await expectReviewPosition();
   await page.waitForFunction(dark => [...document.querySelectorAll('#review-panel diffs-container')]
     .flatMap(container => [...container.shadowRoot.querySelectorAll('[data-line] span[style]')])
     .some(element => element.textContent.includes("export") && getComputedStyle(element).color !== dark), darkToken);
@@ -924,7 +988,7 @@ try {
   assert.equal(await page.evaluate(() => document.documentElement.dataset.ptyId), firstPty);
   await changesToggle.click();
   assert.equal(await themeLayout.inputValue(), "split");
-  await page.waitForFunction(top => Math.abs(document.querySelector('#review-panel .workspace-review-scroll').scrollTop - top) <= 2, reviewTop);
+  await expectReviewPosition();
   await terminalToggle.click();
   await expectTerminalHistory("PTY_OK");
   await terminal.press("Control+f");

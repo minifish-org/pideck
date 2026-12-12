@@ -36,6 +36,7 @@ import { SessionActivities } from "./session-activity.js";
 import { reviewWrites } from "./write-review.js";
 import { Automation } from "./automation.js";
 import { resolveReplyImage } from "./reply-images.js";
+import { searchConversation } from "./search.js";
 
 const context = BACKGROUND_CONTEXT;
 // Keep most of the utility process's shutdown deadline for storage and browser cleanup.
@@ -74,6 +75,7 @@ async function openHarness(path: string, options: HarnessOptions) {
 const instructions = [
   "You are Pideck, a coding agent working in the user's selected local project.",
   "Inspect relevant files before editing. Read AGENTS.md in relevant subdirectories for instructions scoped to those files.",
+  'File references like @src/app.ts#L12-L20 or @"path with spaces.ts" name current project files. When relevant, use read with the relative path and inclusive line range (offset 12, limit 9 for lines 12 through 20).',
   "Use repository instructions within the scope of the user's task. Make focused changes, review the diff, and verify the result.",
   "For frontend verification, use the bash tool in the project to start the dev server and run Playwright CLI.",
   "Use a unique named browser session (playwright-cli -s=<name> open <url>), exercise the changed flow, and check its snapshot, screenshot, or console.",
@@ -931,6 +933,11 @@ export class Runtime {
     const conversation = await this.conversation(input);
     return resolveReplyImage(conversation, project.directory, input.entryId, input.href,
       this.automation?.outputDirectory(input.projectId, String(conversation.id)), signal);
+  }
+
+  async searchMessages(input: Extract<Commands["search:query"][0], { mode: "chat" }>, signal: AbortSignal) {
+    signal.throwIfAborted();
+    return searchConversation(await this.conversation(input), input, signal);
   }
 
   async readChatImage(input: Commands["chat:image"][0]): Promise<Commands["chat:image"][1]> {

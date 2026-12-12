@@ -1,9 +1,10 @@
-import { parsePatchFiles, type CodeViewLineSelection, type FileDiffMetadata } from "@pierre/diffs";
-import { CodeView, FileDiff, Virtualizer, WorkerPoolContextProvider, type CodeViewHandle, type FileDiffOptions } from "@pierre/diffs/react";
+import { parsePatchFiles, type CodeViewLineSelection, type FileDiffMetadata, type SelectedLineRange } from "@pierre/diffs";
+import { CodeView, FileDiff, WorkerPoolContextProvider, type CodeViewHandle, type FileDiffOptions } from "@pierre/diffs/react";
 import DiffWorker from "@pierre/diffs/worker/worker.js?worker";
-import { ArrowLeft, ArrowUpRight } from "lucide-react";
+import { ArrowLeft, ArrowUpRight, AtSign } from "lucide-react";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import type { Project, ReviewFile, ReviewFileContents, ReviewPatch } from "../shared/api";
+import type { FileLocation, Project, ReviewFile, ReviewFileContents, ReviewPatch } from "../shared/api";
+import { fileReference, searchablePath } from "../shared/file-location";
 import { Icon } from "./Icons";
 import { useAppearance } from "./appearance";
 import { diffContainsLine, fileLineCount } from "./review-target";
@@ -57,29 +58,62 @@ function PatchView({ patch, files, style, wrap }: { patch: string; files: FileDi
   }} />);
 }
 
-function LinkedPatchView({ files, style, line, selectionVersion }: {
-  files: FileDiffMetadata[]; style: DiffStyle; line: number; selectionVersion?: number;
+function ReviewDiff({ files, style, line, endLine, selectionVersion, actions, visible, initialPosition, onScrollPosition }: {
+  files: FileDiffMetadata[]; style: DiffStyle; line?: number; endLine?: number; selectionVersion?: number;
+  actions: RenderActions;
+  visible: boolean; initialPosition?: PreviewPosition; onScrollPosition: (position: PreviewPosition) => void;
 }) {
-  const appearance = useAppearance();
-  const viewer = useRef<CodeViewHandle<undefined, undefined>>(null);
+  const { appearance, viewer, container, onScroll, onRendered, resumeReading } =
+    useReviewPosition(visible, line === undefined ? initialPosition : undefined, onScrollPosition);
   const items = useMemo(() => files.map((fileDiff, index) => ({
     id: fileDiff.cacheKey ?? String(index), type: "diff" as const, fileDiff,
   })), [files]);
-  const id = items.findLast(item => diffContainsLine([item.fileDiff], line))?.id;
+  const id = line && items.findLast(item => diffContainsLine([item.fileDiff], line))?.id;
+  const [selection, setSelection] = useState<CodeViewLineSelection | null>(null);
+  const selected = selection && items.some(item => item.id === selection.id) ? selection : null;
+  useLayoutEffect(() => {
+    if (!visible) return;
+    const node = container.current;
+    // Pierre toggles a single selected number off even on the opposite side.
+    // Clear that selection before its gutter handler starts the new one.
+    function changeSide(event: PointerEvent) {
+      if (event.button !== 0 || event.shiftKey) return;
+      const range = viewer.current?.getSelectedLines()?.range;
+      if (!range || range.start !== range.end) return;
+      const gutter = event.composedPath().find((element): element is HTMLElement =>
+        element instanceof HTMLElement && element.hasAttribute("data-column-number"));
+      if (!gutter || Number(gutter.dataset.columnNumber) !== range.start) return;
+      const type = gutter.dataset.lineType;
+      const deletion = type === "change-deletion" || (type !== "change-addition" && !!gutter.closest("[data-deletions]"));
+      if (deletion !== (range.side === "deletions")) viewer.current?.getInstance()?.setSelectedLines(null, { notify: false });
+    }
+    node?.addEventListener("pointerdown", changeSide, true);
+    return () => node?.removeEventListener("pointerdown", changeSide, true);
+  }, [container, viewer, visible]);
   useEffect(() => {
-    if (!id) return;
-    viewer.current?.setSelectedLines({ id, range: { start: line, end: line, side: "additions" } });
-    viewer.current?.scrollTo({ type: "line", id, lineNumber: line, side: "additions", align: "center" });
-  }, [id, line, selectionVersion]);
-  return <CodeView ref={viewer} className="workspace-review-scroll workspace-diff" items={items}
-    options={{ ...diffOptions, hunkSeparators: "line-info", themeType: appearance, diffStyle: style,
-      overflow: "wrap", disableFileHeader: files.length === 1 }} />;
+    if (!id || !line) return;
+    resumeReading();
+    setSelection({ id, range: { start: line, end: endLine ?? line, side: "additions" } });
+    viewer.current?.scrollTo({ type: "line", id, lineNumber: line, side: "additions", align: "center", behavior: "instant" });
+  }, [id, line, endLine, selectionVersion, resumeReading, viewer]);
+  // A hidden virtualized diff measures rows as zero-height. Keep its
+  // selection and reading position above the viewer while it is hidden.
+  if (!visible) return null;
+  return <>
+    <CodeView ref={viewer} containerRef={container} className="workspace-review-scroll workspace-diff" items={items} onScroll={onScroll}
+      selectedLines={selected} onSelectedLinesChange={setSelection}
+      options={{ ...diffOptions, onPostRender: onRendered, themeType: appearance, diffStyle: style,
+        overflow: "wrap", disableFileHeader: files.length === 1 }} />
+    {actions(files.length === 1 ? selected?.range : undefined)}
+  </>;
 }
 
 type PreviewPosition = { top: number; line?: number; offset?: number };
+type RenderActions = (range?: SelectedLineRange | null) => React.ReactNode;
 
-function FilePreview({ projectId, path, line, selectionVersion, revision, visible, initialPosition, onScrollPosition }: {
+function FilePreview({ projectId, path, line, endLine, selectionVersion, revision, visible, initialPosition, onScrollPosition, actions }: {
   projectId: string; path: string; line?: number; selectionVersion?: number; revision: number; visible: boolean; initialPosition?: PreviewPosition;
+  endLine?: number; actions: RenderActions;
   onScrollPosition: (position: PreviewPosition) => void;
 }) {
   const [result, setResult] = useState<{ value?: ReviewFileContents; error?: string }>();
@@ -100,29 +134,30 @@ function FilePreview({ projectId, path, line, selectionVersion, revision, visibl
     };
   }, [projectId, path, revision, visible, attempt]);
   if (!result) return <p className="workspace-empty" role="status">Reading file…</p>;
-  if (result.error) return <ReviewIssue message={result.error} onRetry={() => setAttempt(current => current + 1)} />;
+  if (result.error) return <><ReviewIssue message={result.error} onRetry={() => setAttempt(current => current + 1)} />{actions()}</>;
   const contents = result.value?.contents;
-  if (contents === null || contents === undefined) return <p className="workspace-empty" role="status">{result.value?.reason}</p>;
-  return <PreviewContents path={path} contents={contents} line={line} reading={reading}
+  if (contents === null || contents === undefined) return <><p className="workspace-empty" role="status">{result.value?.reason}</p>{actions()}</>;
+  return <PreviewContents path={path} contents={contents} line={line} endLine={endLine} actions={actions} reading={reading}
     selectionVersion={selectionVersion} initialPosition={initialPosition} visible={visible} onScrollPosition={onScrollPosition} />;
 }
 
-function PreviewContents({ path, contents, line, selectionVersion, reading, initialPosition, visible, onScrollPosition }: {
-  path: string; contents: string; line?: number; selectionVersion?: number; reading: boolean; initialPosition?: PreviewPosition;
-  visible: boolean; onScrollPosition: (position: PreviewPosition) => void;
-}) {
+// CodeView lays out virtual rows after a panel reopens or changes theme.
+// Restore the diff's offset until its rows are measured. Full files keep
+// their wrapped-line anchor until the user takes over.
+function useReviewPosition(visible: boolean, initialPosition: PreviewPosition | undefined,
+  onScrollPosition: (position: PreviewPosition) => void, path?: string) {
   const appearance = useAppearance();
   const viewer = useRef<CodeViewHandle<undefined, undefined>>(null);
   const container = useRef<HTMLDivElement | null>(null);
   const shown = useRef(visible);
-  const readingPosition = useRef(line === undefined ? initialPosition : undefined);
+  const readingPosition = useRef(initialPosition);
   const restoring = useRef(false);
   const restoreFrame = useRef<number | undefined>(undefined);
   const scrollAppearance = useRef(appearance);
   const rememberPosition = useCallback((top: number) => {
     const instance = viewer.current?.getInstance();
-    const item = instance?.getRenderedItems().find(item => item.id === path && item.type === "file");
-    const itemTop = instance?.getTopForItem(path);
+    const item = path ? instance?.getRenderedItems().find(item => item.id === path && item.type === "file") : undefined;
+    const itemTop = path ? instance?.getTopForItem(path) : undefined;
     const anchor = item?.type === "file" && itemTop !== undefined ? item.instance.getNumericScrollAnchor(top - itemTop) : undefined;
     const position = { top, ...(anchor && itemTop !== undefined ? { line: anchor.lineNumber, offset: itemTop + anchor.top - top } : {}) };
     readingPosition.current = position;
@@ -137,13 +172,16 @@ function PreviewContents({ path, contents, line, selectionVersion, reading, init
       const instance = viewer.current?.getInstance();
       if (!instance) return;
       const target = readingPosition.current;
-      const item = instance.getRenderedItems().find(item => item.id === path && item.type === "file");
-      const itemTop = instance.getTopForItem(path);
+      const item = path ? instance.getRenderedItems().find(item => item.id === path && item.type === "file") : undefined;
+      const itemTop = path ? instance.getTopForItem(path) : undefined;
       const position = target.line !== undefined && item?.type === "file" ? item.instance.getLinePosition(target.line) : undefined;
       const desiredTop = position && itemTop !== undefined ? itemTop + position.top - (target.offset ?? 0) : target.top;
       const boundedTop = Math.max(0, Math.min(desiredTop, instance.getScrollHeight() - instance.getHeight()));
-      if (Math.abs(instance.getScrollTop() - boundedTop) <= 1) return;
-      if (target.line !== undefined) {
+      if (Math.abs(instance.getScrollTop() - boundedTop) <= 1) {
+        if (!path && Math.abs(boundedTop - desiredTop) <= 1) restoring.current = false;
+        return;
+      }
+      if (path && target.line !== undefined) {
         viewer.current?.scrollTo({ type: "line", id: path, lineNumber: target.line, align: "start", offset: target.offset, behavior: "instant" });
       } else viewer.current?.scrollTo({ type: "position", position: target.top, behavior: "instant" });
     });
@@ -159,13 +197,13 @@ function PreviewContents({ path, contents, line, selectionVersion, reading, init
     shown.current = visible;
     restoring.current = true;
     scrollAppearance.current = appearance;
-    if (visible && readingPosition.current !== undefined) restorePosition();
+    if (visible && readingPosition.current && (path || readingPosition.current.top > 0)) restorePosition();
     else if (visible) restoring.current = false;
     return () => {
       if (restoreFrame.current !== undefined) cancelAnimationFrame(restoreFrame.current);
       restoreFrame.current = undefined;
     };
-  }, [appearance, restorePosition, visible]);
+  }, [appearance, path, restorePosition, visible]);
   useEffect(() => {
     const element = container.current;
     if (!visible || !element) return;
@@ -193,13 +231,28 @@ function PreviewContents({ path, contents, line, selectionVersion, reading, init
       });
     }
   }, [rememberPosition, restorePosition]);
+  const onScroll = useCallback((position: number) => {
+    if (!visible || scrollAppearance.current !== appearance) return;
+    if (!path && position === readingPosition.current?.top) restoring.current = false;
+    if (!restoring.current) rememberPosition(position);
+  }, [appearance, path, rememberPosition, visible]);
+  return { appearance, viewer, container, resumeReading, onRendered, onScroll };
+}
+
+function PreviewContents({ path, contents, line, endLine, actions, selectionVersion, reading, initialPosition, visible, onScrollPosition }: {
+  path: string; contents: string; line?: number; selectionVersion?: number; reading: boolean; initialPosition?: PreviewPosition;
+  endLine?: number; actions: RenderActions;
+  visible: boolean; onScrollPosition: (position: PreviewPosition) => void;
+}) {
+  const { appearance, viewer, container, onScroll, onRendered, resumeReading } =
+    useReviewPosition(visible, line === undefined ? initialPosition : undefined, onScrollPosition, path);
   const items = useMemo(() => [{ id: path, type: "file" as const,
     file: { name: path, contents, cacheKey: `pideck-file-${++patchId}` } }], [path, contents]);
-  const lineCount = fileLineCount(contents);
-  const lineExists = line !== undefined && line <= lineCount;
+  const lineCount = useMemo(() => fileLineCount(contents), [contents]);
+  const lineExists = line !== undefined && (endLine ?? line) <= lineCount;
   const [selectedLines, setSelectedLines] = useState<CodeViewLineSelection | null>(() => lineExists && line !== undefined
-    ? { id: path, range: { start: line, end: line } } : null);
-  const lastLocation = useRef<{ line?: number; selectionVersion?: number; lineExists: boolean; hidden?: boolean;
+    ? { id: path, range: { start: line, end: endLine ?? line } } : null);
+  const lastLocation = useRef<{ line?: number; endLine?: number; selectionVersion?: number; lineExists: boolean; hidden?: boolean;
     instance: ReturnType<CodeViewHandle<undefined, undefined>["getInstance"]> } | undefined>(undefined);
   useEffect(() => {
     if (!visible) {
@@ -210,22 +263,22 @@ function PreviewContents({ path, contents, line, selectionVersion, reading, init
     const instance = viewer.current?.getInstance();
     if (!instance) return;
     const previous = lastLocation.current;
-    const sameLocation = previous && previous.line === line && previous.selectionVersion === selectionVersion;
-    if (previous?.instance === instance && previous.line === line
-      && previous.selectionVersion === selectionVersion && previous.lineExists === lineExists) return;
-    lastLocation.current = { line, selectionVersion, lineExists, instance };
+    const sameLocation = previous && previous.line === line && previous.endLine === endLine
+      && previous.selectionVersion === selectionVersion && previous.lineExists === lineExists;
+    if (sameLocation && previous.instance === instance) return;
+    lastLocation.current = { line, endLine, selectionVersion, lineExists, instance };
     if (!lineExists || line === undefined) {
       if (!sameLocation) setSelectedLines(null);
       return;
     }
-    if (!sameLocation) setSelectedLines({ id: path, range: { start: line, end: line } });
+    if (!sameLocation) setSelectedLines({ id: path, range: { start: line, end: endLine ?? line } });
     if (!sameLocation || !previous.hidden) {
       resumeReading();
       viewer.current?.scrollTo({ type: "line", id: path, lineNumber: line, align: "center", behavior: "instant" });
     }
-  }, [items, line, lineExists, path, reading, resumeReading, selectionVersion, visible]);
+  }, [items, line, endLine, lineExists, path, reading, resumeReading, selectionVersion, visible]);
   return <>
-    {!reading && line !== undefined && !lineExists && <p className="workspace-empty" role="status">Line {line} is not in this file.</p>}
+    {!reading && line !== undefined && !lineExists && <p className="workspace-empty" role="status">Line {endLine ?? line} is not in this file.</p>}
     {!contents ? <p className="workspace-empty">Empty file.</p>
       : visible && <WorkerPoolContextProvider poolOptions={workerOptions} highlighterOptions={highlighterOptions}>
           <CodeView ref={viewer} className="workspace-review-scroll workspace-diff" items={items}
@@ -237,12 +290,11 @@ function PreviewContents({ path, contents, line, selectionVersion, reading, init
                 element.setAttribute("aria-busy", String(reading));
               }
             }}
-            onScroll={position => {
-              if (visible && !restoring.current && scrollAppearance.current === appearance) rememberPosition(position);
-            }}
+            onScroll={onScroll}
             options={{ ...highlighterOptions, enableLineSelection: true, themeType: appearance, overflow: "wrap", disableFileHeader: true,
               onPostRender: onRendered }} />
         </WorkerPoolContextProvider>}
+    {actions(selectedLines && Math.max(selectedLines.range.start, selectedLines.range.end) <= lineCount ? selectedLines.range : null)}
   </>;
 }
 
@@ -298,6 +350,11 @@ type ReviewPanelProps = {
   selectedPath?: string;
   selectedPatch?: string;
   selectedLine?: number;
+  selectedEndLine?: number;
+  selectedView?: "file" | "diff";
+  searchNavigation?: React.ReactNode;
+  onReference: (target: FileLocation) => void;
+  onView: (target: FileLocation, view: "file" | "diff") => void;
   onSelectWorkingTreeFile: (path: string) => void;
   rememberedPath?: string;
   onRememberPath?: (path: string | undefined) => void;
@@ -315,9 +372,11 @@ export function ReviewPanel(props: ReviewPanelProps) {
   return <ProjectReview key={props.project.id} {...props} />;
 }
 
-function ProjectReview({ project, visible, overlay, onClose, selectedPath, selectedPatch, selectedLine, onSelectWorkingTreeFile,
+function ProjectReview({ project, visible, overlay, onClose, selectedPath, selectedPatch, selectedLine, selectedEndLine,
+  selectedView, searchNavigation, onReference, onView, onSelectWorkingTreeFile,
   rememberedPath, onRememberPath, refreshVersion, selectionVersion }: ReviewPanelProps) {
   const requestedPath = normalizePath(project.directory, selectedPath);
+  const fullFile = selectedView === "file";
   const showMessagePatch = Boolean(selectedPatch);
   const requestedGitPath = showMessagePatch ? undefined : requestedPath;
   const [path, setPath] = useState(requestedGitPath ?? rememberedPath);
@@ -335,7 +394,6 @@ function ProjectReview({ project, visible, overlay, onClose, selectedPath, selec
   const panel = useRef<HTMLElement>(null);
   const nav = useRef<HTMLElement>(null);
   const watchReady = useRef(false);
-  const scrollPositions = useRef(new Map<string, number>());
   const previewPositions = useRef(new Map<string, PreviewPosition>());
   const lastRefreshVersion = useRef(refreshVersion);
   const style = layout === "auto" ? (wide ? "split" : "unified") : layout;
@@ -343,18 +401,20 @@ function ProjectReview({ project, visible, overlay, onClose, selectedPath, selec
   const messagePath = requestedPath ?? "Edit patch";
   const listReady = list?.revision === revision;
   const selectedFile = files.find(candidate => candidate.path === path);
-  const missingRequestedFile = list && !list.error && !selectedFile && requestedGitPath !== undefined && requestedGitPath === path;
+  const missingRequestedFile = list && !selectedFile && requestedGitPath !== undefined && requestedGitPath === path;
   const file = showMessagePatch || missingRequestedFile ? undefined : selectedFile ?? files[0];
   const currentPath = file?.path;
   const currentResult = result?.path === currentPath ? result : undefined;
   const patch = showMessagePatch ? selectedPatch : currentResult?.value?.patch;
   const parsed = usePatch(patch);
-  const loading = !listReady || Boolean(currentPath && !list?.error
+  const linkedLine = selectedLine && currentPath === requestedGitPath && diffContainsLine(parsed, selectedLine) ? selectedLine : undefined;
+  const linkedEnd = linkedLine && selectedEndLine && diffContainsLine(parsed, linkedLine, selectedEndLine) ? selectedEndLine : undefined;
+  const loading = !listReady || Boolean(!fullFile && currentPath && !list?.error
     && (result?.path !== currentPath || result.revision !== revision));
   const previewPath = requestedGitPath && requestedGitPath === path
-    && ((previewSelection?.path === requestedGitPath && previewSelection.selectionVersion === selectionVersion)
-      || list?.error || missingRequestedFile || (selectedLine !== undefined && currentResult
-      && !diffContainsLine(parsed, selectedLine))) ? requestedGitPath : undefined;
+    && (fullFile || (previewSelection?.path === requestedGitPath && previewSelection.selectionVersion === selectionVersion)
+      || list?.error || missingRequestedFile || (!selectedView && selectedLine !== undefined && currentResult && !linkedLine))
+    ? requestedGitPath : undefined;
   const query = filter.trim().toLocaleLowerCase();
   const visibleFiles = files.filter(candidate => !query || candidate.path.toLocaleLowerCase().includes(query));
   const fileTabStop = visibleFiles.find(candidate => candidate.path === currentPath) ?? visibleFiles[0];
@@ -382,20 +442,12 @@ function ProjectReview({ project, visible, overlay, onClose, selectedPath, selec
   }, []);
 
   useLayoutEffect(() => {
-    const saved = scrollPositions.current.get(scrollKey);
-    if (saved === undefined) return;
-    if (!visible || previewPath) return;
-    const scroller = panel.current?.querySelector<HTMLElement>(".workspace-review-scroll");
-    if (scroller) scroller.scrollTop = saved;
-  }, [previewPath, scrollKey, visible]);
-
-  useEffect(() => {
     const last = lastSelection.current;
     if (last.requestedPath === requestedPath && last.selectedPatch === selectedPatch && last.selectionVersion === selectionVersion) return;
     lastSelection.current = { requestedPath, selectedPatch, selectionVersion };
     setPath(requestedGitPath ?? rememberedPath);
-    setFilter("");
-  }, [rememberedPath, requestedGitPath, requestedPath, selectedPatch, selectionVersion]);
+    if (selectionVersion !== undefined && requestedGitPath !== path) setFilter("");
+  }, [path, rememberedPath, requestedGitPath, requestedPath, selectedPatch, selectionVersion]);
 
   useEffect(() => {
     if (lastRefreshVersion.current === refreshVersion) return;
@@ -474,7 +526,7 @@ function ProjectReview({ project, visible, overlay, onClose, selectedPath, selec
   }, [currentPath, list?.error, listReady, missingRequestedFile, onRememberPath, showMessagePatch]);
 
   useEffect(() => {
-    if (!visible || !watchReady.current || !listReady || !currentPath || list?.error) return;
+    if (fullFile || !visible || !watchReady.current || !listReady || !currentPath || list?.error) return;
     let active = true;
     const timer = window.setTimeout(() => {
       void window.pideck.invoke("review:patch", { projectId: project.id, path: currentPath }).then(
@@ -486,7 +538,7 @@ function ProjectReview({ project, visible, overlay, onClose, selectedPath, selec
       active = false;
       window.clearTimeout(timer);
     };
-  }, [project.id, currentPath, listReady, list?.error, revision, visible]);
+  }, [fullFile, project.id, currentPath, listReady, list?.error, revision, visible]);
 
   const readingDiff = loading && currentPath !== undefined && !currentResult;
   useEffect(() => {
@@ -502,9 +554,14 @@ function ProjectReview({ project, visible, overlay, onClose, selectedPath, selec
     else refresh();
   }
 
+  const hasDiff = parsed.some(item => item.hunks.length > 0);
+  const actions: RenderActions = range => !showMessagePatch && displayedPath && searchablePath(displayedPath) &&
+    <ReviewActions path={displayedPath} range={range} onReference={onReference}
+      onOpenFile={previewPath ? undefined : target => onView(target, "file")}
+      onDiff={previewPath && selectedFile ? target => onView(target, "diff") : undefined} />;
   const showFileList = files.length > 1 || (files.length > 0 && (showMessagePatch || missingRequestedFile)) || Boolean(filter);
   const showSelectionInList = showFileList && visibleFiles.some(candidate => candidate.path === currentPath);
-  const layoutControl = !previewPath && parsed.some(item => item.hunks.length > 0) && <div className="workspace-layout">
+  const layoutControl = !previewPath && hasDiff && <div className="workspace-layout">
     <select aria-label="Diff layout" title="Diff layout" value={layout}
       onChange={event => setLayout(event.target.value as DiffLayout)}>
       <option value="auto">Auto layout</option>
@@ -514,11 +571,7 @@ function ProjectReview({ project, visible, overlay, onClose, selectedPath, selec
     <Icon name="down" width={12} height={12} />
   </div>;
   return <aside className="workspace-review" id="review-panel" ref={panel} tabIndex={-1} aria-label="Review changes"
-    hidden={!visible} data-overlay={overlay || undefined} onScrollCapture={event => {
-      if (visible && !previewPath && event.target instanceof HTMLElement && event.target.classList.contains("workspace-review-scroll")) {
-        scrollPositions.current.set(scrollKey, event.target.scrollTop);
-      }
-    }} onKeyDown={event => {
+    hidden={!visible} data-overlay={overlay || undefined} onKeyDown={event => {
     if (event.key !== "Escape") return;
     event.preventDefault();
     event.stopPropagation();
@@ -532,7 +585,8 @@ function ProjectReview({ project, visible, overlay, onClose, selectedPath, selec
       {files.length > 0 && <span className="workspace-panel-meta">{files.length} {files.length === 1 ? "file" : "files"}</span>}
       {showSelectionInList && (previewPath ? <ReadOnlyFile /> : <><ChangeCount files={parsed} />{layoutControl}</>)}
     </header>
-    {!list && !showMessagePatch ? <p className="workspace-empty" role="status">Reading changes…</p>
+    {searchNavigation}
+    {!list && !showMessagePatch && !fullFile ? <p className="workspace-empty" role="status">Reading changes…</p>
       : <>
         {!previewPath && (list?.error || (watchError && !currentResult?.error)) && <ReviewIssue
           message={list?.error ?? "Automatic updates are unavailable."} onRetry={retryReview} />}
@@ -588,24 +642,58 @@ function ProjectReview({ project, visible, overlay, onClose, selectedPath, selec
               : <ChangeCount files={parsed} />}
             {layoutControl}
           </div>}
-          {previewPath ? <FilePreview key={previewPath} projectId={project.id} path={previewPath} line={selectedLine}
+          {previewPath ? <FilePreview key={previewPath} projectId={project.id} path={previewPath} line={selectedLine} endLine={selectedEndLine} actions={actions}
             selectionVersion={selectionVersion} revision={revision} visible={visible}
             initialPosition={previewPositions.current.get(scrollKey)} onScrollPosition={rememberPreviewScroll} />
             : patch ? <WorkerPoolContextProvider poolOptions={workerOptions} highlighterOptions={highlighterOptions}>
-            {selectedLine && currentPath === requestedGitPath && parsed.length > 0
-              ? <LinkedPatchView key={diffKey} files={parsed} style={style} line={selectedLine} selectionVersion={selectionVersion} />
-              : <Virtualizer key={diffKey} className="workspace-review-scroll">
-              <PatchView patch={patch} files={parsed} style={style} wrap />
-            </Virtualizer>}
+            {hasDiff
+              ? <ReviewDiff key={diffKey} files={parsed} style={style} line={linkedLine} endLine={linkedEnd}
+                  visible={visible} initialPosition={previewPositions.current.get(scrollKey)} onScrollPosition={rememberPreviewScroll}
+                  selectionVersion={selectionVersion} actions={actions} />
+              : <div key={diffKey} className="workspace-review-scroll"><pre className="workspace-raw-patch">{patch}</pre></div>}
           </WorkerPoolContextProvider> : !list?.error && <div className="workspace-review-scroll">
             {currentResult?.error ? <ReviewIssue message={currentResult.error} onRetry={retryReview} />
               : <p className="workspace-empty" role={readingDiff ? "status" : undefined}>
                 {readingDiff ? "Reading diff…" : currentResult?.value?.reason ?? "This file has no current Git changes."}
               </p>}
           </div>}
+          {!previewPath && !hasDiff && actions()}
         </> : !list?.error && <p className="workspace-empty">No Git changes in this project.</p>}
       </>}
   </aside>;
+}
+
+function ReviewActions({ path, range, onReference, onOpenFile, onDiff }: {
+  path: string; range?: SelectedLineRange | null; onReference: (target: FileLocation) => void;
+  onOpenFile?: (target: FileLocation) => void; onDiff?: (target: FileLocation) => void;
+}) {
+  const [copy, setCopy] = useState<"ready" | "copied" | "failed">("ready");
+  const oldSide = range?.side === "deletions" || range?.endSide === "deletions";
+  const line = range && !oldSide ? Math.min(range.start, range.end) : undefined;
+  const endLine = range && !oldSide ? Math.max(range.start, range.end) : undefined;
+  const location = { path, line, endLine };
+  const reference = fileReference(location);
+  useEffect(() => { setCopy("ready"); }, [reference]);
+  useEffect(() => {
+    if (copy === "ready") return;
+    const timer = window.setTimeout(() => setCopy("ready"), 1600);
+    return () => window.clearTimeout(timer);
+  }, [copy]);
+  return <footer className="review-actions">
+    {onOpenFile && <button type="button" className="workspace-action" onClick={() => onOpenFile(location)}>
+      <Icon name="file" width={14} height={14} />Full file</button>}
+    {onDiff && <button type="button" className="workspace-action" onClick={() => onDiff(location)}>
+      <Icon name="diff" width={14} height={14} />Show diff</button>}
+    <span role="status" title={oldSide ? "Removed lines have no current location. Only the path will be inserted." : reference}>
+      {oldSide ? "Path only" : line ? "L" + line + (endLine !== line ? "–" + endLine : "") : ""}
+    </span>
+    <button className="workspace-icon-button" type="button" aria-label={copy === "copied" ? "Reference copied" : "Copy reference"}
+      title={copy === "failed" ? "Copy failed. Try again." : "Copy " + reference} onClick={() => {
+        void window.pideck.invoke("clipboard:write", { text: reference }).then(() => setCopy("copied"), () => setCopy("failed"));
+      }}><Icon name={copy === "copied" ? "check" : copy === "failed" ? "alert" : "copy"} width={14} height={14} /></button>
+    <button className="workspace-action" type="button" title={"Insert " + reference} onClick={() => onReference(location)}>
+      <AtSign size={14} aria-hidden="true" />Add to prompt</button>
+  </footer>;
 }
 
 function FileStatus({ status }: { status: string }) {

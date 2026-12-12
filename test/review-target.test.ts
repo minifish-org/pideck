@@ -8,6 +8,10 @@ test("link targets use real new-file diff lines, excluding collapsed context and
   const files = parsePatchFiles(patch).flatMap(value => value.files);
   assert.equal(diffContainsLine(files, 1), true);
   assert.equal(diffContainsLine(files, 2), true);
+  assert.equal(diffContainsLine(files, 1, 2), true);
+  assert.equal(diffContainsLine(files, 1, 3), false);
+  assert.equal(diffContainsLine(files, 1, 20), false);
+  assert.equal(diffContainsLine(files, 2, 1), false);
   assert.equal(diffContainsLine(files, 3), false);
   assert.equal(diffContainsLine(files, 20), false);
   assert.equal(diffContainsLine(files, 30), false);

@@ -5,10 +5,11 @@ import { ImageBlock } from './ChatImage';
 import { MessageFooter } from './MessageFooter';
 import { MessageMarkdown } from './MessageMarkdown';
 import { readableError } from './conversation';
+import { messageReferences } from './file-mentions';
 
 const InlineDiff = lazy(() => import('./ReviewPanel').then(({ InlineDiff }) => ({ default: InlineDiff })));
 
-export type ReviewSelection = { path?: string; patch?: string; line?: number };
+export type ReviewSelection = { path?: string; patch?: string; line?: number; endLine?: number; view?: 'file' | 'diff' };
 type ToolBlock = Extract<ChatBlock, { type: 'tool' }>;
 
 const toolLabels: Record<string, string> = { read: 'Read', write: 'Write', edit: 'Edit', bash: 'Shell' };
@@ -123,7 +124,9 @@ export const Message = memo(function Message({ message, project, selection, onRe
           switch (block.type) {
             case 'text':
               return message.role === 'user'
-                ? <div key={index}>{block.text}</div>
+                ? <div key={index}>{messageReferences(block.text).map((part, i) => typeof part === 'string' ? part
+                  : <button type="button" key={i} className="message-reference" title="Open current file"
+                      onClick={() => onReview({ ...part.location, view: 'file' })}>{part.label}</button>)}</div>
                 : <MessageMarkdown key={index} text={block.text} project={project} selection={selection} entryId={entryId}
                   streaming={message.id === 'live-assistant'} onReview={onReview} />;
             case 'thinking':

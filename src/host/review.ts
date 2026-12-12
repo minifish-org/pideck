@@ -151,6 +151,24 @@ function reviewMetadata(name: string): boolean {
   return ["HEAD", "index", "packed-refs", "config", "config.worktree", "refs", "info"].includes(top);
 }
 
+// `ls-files` reports paths relative to cwd, including when the selected
+// project is a subdirectory of a larger working tree.
+export async function projectPaths(cwd: string, signal: AbortSignal): Promise<string[] | undefined> {
+  const inside = (await git(cwd, ["rev-parse", "--is-inside-work-tree"], signal)).trim();
+  if (!inside) return undefined;
+  if (inside !== "true") return [];
+  try {
+    const output = await git(cwd, ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "."],
+      signal, [], 8 * 1024 * 1024);
+    return [...new Set(output.split("\0").filter(Boolean))];
+  } catch (cause) {
+    if ((cause as NodeJS.ErrnoException).code === "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") {
+      throw new Error("Too many files to search. Open a smaller project folder.");
+    }
+    throw cause;
+  }
+}
+
 export async function listChanges(cwd: string, signal?: AbortSignal): Promise<ReviewFile[]> {
   const prefixResult = await git(cwd, ["rev-parse", "--is-inside-work-tree", "--show-prefix"], signal);
   if (!prefixResult.startsWith("true\n")) return [];

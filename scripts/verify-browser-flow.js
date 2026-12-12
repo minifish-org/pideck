@@ -1405,13 +1405,19 @@ async page => {
     return scroll.scrollHeight - scroll.clientHeight > 80;
   });
   await transcript.hover({ position: { x: 8, y: 40 } });
-  await page.mouse.wheel(0, -1000);
-  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-  await page.mouse.wheel(0, -1000);
+  // Don't read the first of two in-flight wheel events as the final anchor.
+  // Restore a partially visible message so defaulting to the top cannot pass.
+  await page.mouse.wheel(0, -10_000);
+  await page.waitForFunction(() => document.querySelector(".chat-scroll").scrollTop === 0);
+  await page.mouse.wheel(0, 64);
   const position = await page.waitForFunction(() => {
     const preferences = JSON.parse(localStorage.getItem("pideck.workspace.v1") ?? "{}");
     const id = preferences.sessions?.[preferences.projectId];
-    return preferences.reading?.[preferences.projectId]?.[id];
+    const saved = preferences.reading?.[preferences.projectId]?.[id];
+    const scroll = document.querySelector(".chat-scroll");
+    const anchor = saved && scroll.querySelector(`[data-message-id="${CSS.escape(saved.messageId)}"]`);
+    if (anchor && saved.offset < 0 && Math.abs(anchor.getBoundingClientRect().top -
+        scroll.getBoundingClientRect().top - saved.offset) <= 2) return saved;
   }).then(handle => handle.jsonValue()).catch(async cause => {
     const geometry = await transcript.evaluate(scroll => [scroll.scrollTop, scroll.scrollHeight, scroll.clientHeight]);
     throw new Error(`The transcript did not save its reading position at ${geometry.join("/")}: ${cause.message}`);
@@ -1766,19 +1772,23 @@ async page => {
   await expectSameShell();
   await layout.selectOption("split");
   await splitDiff.waitFor();
-  const reviewScrollTop = await review.locator(".workspace-review-scroll").evaluate(async scroller => {
+  const reviewPosition = await review.locator(".workspace-review-scroll").evaluate(async scroller => {
     scroller.scrollTop = 900;
     await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
-    return scroller.scrollTop;
+    return { top: scroller.scrollTop, height: scroller.scrollHeight };
   });
-  if (reviewScrollTop < 800) throw new Error("The historical review did not scroll.");
-  const expectRetainedReview = async () => {
+  if (reviewPosition.top < 800) throw new Error("The historical review did not scroll.");
+  const expectRetainedReview = async (expected = reviewPosition) => {
     await chatPatch.waitFor();
     await expectActiveTool("changes");
     if (await layout.inputValue() !== "split") throw new Error("Reopening Changes reset the review layout.");
-    await page.waitForFunction(top =>
-      Math.abs(document.querySelector("#review-panel .workspace-review-scroll")?.scrollTop - top) <= 2, reviewScrollTop)
-      .catch(async error => { throw new Error(`Review scroll changed: expected ${reviewScrollTop}, received ${await review.locator(".workspace-review-scroll").evaluate(element => element.scrollTop)}.`, { cause: error }); });
+    await page.waitForFunction(({ top, height }) => {
+      const scroller = document.querySelector("#review-panel .workspace-review-scroll");
+      return scroller && Math.abs(scroller.scrollTop - top) <= 2 && Math.abs(scroller.scrollHeight - height) <= 2;
+    }, expected).catch(async error => {
+      const actual = await review.locator(".workspace-review-scroll").evaluate(el => ({ top: el.scrollTop, height: el.scrollHeight }));
+      throw new Error(`Review scroll changed: expected ${JSON.stringify(expected)}, received ${JSON.stringify(actual)}.`, { cause: error });
+    });
   };
   const reviewCode = review.locator('[data-line] span[style]').filter({ hasText: "const" }).first();
   await reviewCode.waitFor();
@@ -1861,6 +1871,15 @@ async page => {
   await expectActiveTool();
   await changes.click();
   await expectRetainedReview();
+  await review.locator(".workspace-review-scroll").evaluate(async scroller => {
+    scroller.scrollTop = 1500;
+    await new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
+  });
+  const secondPosition = { ...reviewPosition, top: 1500 };
+  await expectRetainedReview(secondPosition);
+  await changes.click();
+  await changes.click();
+  await expectRetainedReview(secondPosition);
   await layout.selectOption("auto");
   await review.getByRole("heading", { name: "Changes", exact: true }).waitFor();
   await review.getByRole("navigation", { name: "Changed files" }).getByRole("button", { name: /example\.ts/ }).click();
