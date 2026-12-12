@@ -1,0 +1,333 @@
+diff --git a/packages/durable/src/session/transaction.ts b/packages/durable/src/session/transaction.ts
+index 4dbe3f2..d1e4773 100644
+--- a/packages/durable/src/session/transaction.ts
++++ b/packages/durable/src/session/transaction.ts
+@@ -21,8 +21,9 @@ import {
+ 	type ResolvedAddress,
+ 	resolveAddress,
+ } from "../documents.ts";
+-import { ReadAfterWrite } from "../errors.ts";
++import { ConversationDeleting, ReadAfterWrite } from "../errors.ts";
+ import type { SettledSubmissionRecord } from "../harness/types.ts";
++import { scanAll } from "../harness/util.ts";
+ import { checkIdentity } from "../ids.ts";
+ import { deliverSignal, isSettled, type SignalResult, type SignalToken, SubmissionSettled } from "../signals.ts";
+ import type {
+@@ -151,6 +152,11 @@ export interface TransactionHost {
+ 	install(document: LoadedDocument): void;
+ 	/** Remove a retired incarnation if it is still the cached occupant of its address. */
+ 	evict(addressId: string, recordId: DocumentId): void;
++	/**
++	 * Whether a conversation is being deleted and takes no new work; `undefined` when the Session deletes none. A plain
++	 * Session never does.
++	 */
++	closing(conversationId: ConversationId): Promise<boolean> | undefined;
+ 	/** Stage writes that belong to every newly created or forked conversation, in its creating transaction. */
+ 	conversationCreated(tx: Transaction, record: ConversationRecord): Promise<void>;
+ 	/** The newest entry ID visible from a conversation, known from the Session's commits. */
+@@ -273,6 +279,8 @@ export class Transaction implements Tx {
+ 	readonly #submissions = new Map<SubmissionId, SubmissionRecord>();
+ 	/** Submission settlements and placements in staging order; resolved against the latest candidate record during assembly. */
+ 	readonly #submissionChanges: { readonly id: SubmissionId; readonly change: SubmissionChange }[] = [];
++	/** Conversations `deleteConversations()` staged, written after every other write of the batch. */
++	readonly #deletedConversationIds: ConversationId[] = [];
+ 
+ 	/** Write and publication plans of every staged incarnation, built during assembly. */
+ 	readonly #plans: DocumentPlan[] = [];
+@@ -401,6 +409,8 @@ export class Transaction implements Tx {
+ 			...(parent === undefined ? {} : { parent }),
+ 			...(owner === undefined ? {} : { owner }),
+ 		};
++		if (parent !== undefined) await this.#requireOpenConversation(parent.conversationId);
++		this.#assertOpen();
+ 		const copies =
+ 			parent === undefined
+ 				? []
+@@ -425,6 +435,52 @@ export class Transaction implements Tx {
+ 		return record;
+ 	}
+ 
++	/**
++	 * Internal: delete conversations whose tasks are all terminal (`conversation.delete`), after the commit's other
++	 * writes. Settles their queued and placed submissions `unanswered` (reason `deleted`) and retires their current
++	 * documents, so waiters, watches, and the cache follow. Reads tables, so before the first table write.
++	 */
++	deleteConversations(ids: readonly ConversationId[]): Promise<void> {
++		try {
++			this.#assertOpen();
++			if (this.#hasTableWrite) throw new ReadAfterWrite("Transaction.deleteConversations()");
++			this.#hasTableWrite = true;
++			return this.#track(this.#stageDeletion(ids));
++		} catch (error) {
++			return Promise.reject(error);
++		}
++	}
++
++	async #stageDeletion(ids: readonly ConversationId[]): Promise<void> {
++		const storage = this.#host.storage;
++		const context = this.#context;
++		for (const id of ids) {
++			for (const status of ["queued", "placed"] as const) {
++				const submissions = await scanAll((cursor) =>
++					storage.scanSubmissions({ conversationId: id, status }, INTERNAL_SCAN_PAGE_SIZE, cursor, context),
++				);
++				for (const { id: submissionId } of submissions) {
++					this.#submissionChanges.push({ id: submissionId, change: { status: "unanswered", reason: "deleted" } });
++				}
++			}
++			const scope = { kind: "conversation", conversationId: id } as const;
++			const documents = await scanAll((cursor) =>
++				storage.scanDocuments({ scope, at: "current" }, INTERNAL_SCAN_PAGE_SIZE, cursor, context),
++			);
++			for (const record of documents) {
++				const entry: DocumentEntry = {
++					addressId: addressId(record),
++					address: record,
++					target: { kind: "retire-only", record },
++					retireOnCommit: true,
++				};
++				this.#documents.push(entry);
++				this.#latestDocumentByAddress.set(entry.addressId, entry);
++			}
++			this.#deletedConversationIds.push(id);
++		}
++	}
++
+ 	appendEntry(conversationId: ConversationId, value: EntryDraft): Promise<EntryRecord>;
+ 	appendEntry<D extends JsonValue>(
+ 		token: Entry<D>,
+@@ -497,7 +553,7 @@ export class Transaction implements Tx {
+ 			}
+ 			const conversationId = owner?.conversationId ?? options.conversationId ?? this.#scope.conversationId;
+ 			if (conversationId === undefined) throw new TypeError("Tx.createTask() requires options.conversationId");
+-			await this.#requireConversation(conversationId);
++			await this.#requireOpenConversation(conversationId);
+ 			this.#assertOpen();
+ 			const definition = task.definition;
+ 			const checkpoint = definition.initial(input);
+@@ -532,7 +588,7 @@ export class Transaction implements Tx {
+ 	createSubmission(create: SubmissionCreate): Promise<SubmissionRecord> {
+ 		return this.#write(async () => {
+ 			if (create.requestId !== undefined) checkIdentity("Request ID", create.requestId);
+-			await this.#requireConversation(create.conversationId);
++			await this.#requireOpenConversation(create.conversationId);
+ 			this.#assertOpen();
+ 			const id = await this.#host.storage.mintId<SubmissionId>();
+ 			this.#assertOpen();
+@@ -1103,6 +1159,8 @@ export class Transaction implements Tx {
+ 			if (plan.content !== undefined) writes.push(plan.content);
+ 			if (plan.retire) writes.push({ type: "document.retire", id: plan.record.id });
+ 		}
++		// Last: what the batch settles or retires in a deleted conversation is published, then deleted with it.
++		for (const id of this.#deletedConversationIds) writes.push({ type: "conversation.delete", id });
+ 		return writes;
+ 	}
+ 
+@@ -1216,6 +1274,14 @@ export class Transaction implements Tx {
+ 		}
+ 	}
+ 
++	/** As `#requireConversation()`, and refuse one being deleted: new work, such as a task or a fork, needs an open one. */
++	async #requireOpenConversation(id: ConversationId): Promise<void> {
++		if (this.#createdConversationIds.has(id)) return;
++		await this.#requireConversation(id);
++		const gate = this.#host.closing(id);
++		if (gate !== undefined && (await gate)) throw new ConversationDeleting(id);
++	}
++
+ 	/**
+ 	 * Lifecycle times: `startedAt` on the first change to `running`, `endedAt` on the change to `terminal`. Once set,
+ 	 * they carry over from the replaced record; records written before they existed lack them.
+diff --git a/packages/durable/src/storage/sqlite/migrations.ts b/packages/durable/src/storage/sqlite/migrations.ts
+index 3500eec..ab1d70a 100644
+--- a/packages/durable/src/storage/sqlite/migrations.ts
++++ b/packages/durable/src/storage/sqlite/migrations.ts
+@@ -110,14 +110,22 @@ export function createSqliteMigrations(schema: SqliteSchema): readonly SqliteMig
+ 		`CREATE INDEX ${indexes.tasksByAbortRequested} ON ${tables.tasks} (abort_requested, id)`,
+ 		`CREATE INDEX ${indexes.tasksByBackground} ON ${tables.tasks} (background, id)`,
+ 	];
+-	// Version 3 stores indexed strings as plain text instead of JSON string literals. An escaped lone surrogate or NUL
++	// Pideck shipped the deletion patch's fork index as version 3 before Pi 1.8.
++	const forks: readonly string[] = [
++		`ALTER TABLE ${tables.conversations} ADD COLUMN parent_conversation_id INTEGER`,
++		`UPDATE ${tables.conversations} SET parent_conversation_id = json_extract(record, '$.parent.conversationId')`,
++		`CREATE INDEX ${indexes.conversationsByParent} ON ${tables.conversations} (parent_conversation_id, id)`,
++	];
++	// Version 4 stores indexed strings as plain text instead of JSON string literals. An escaped lone surrogate or NUL
+ 	// (which `json_extract` would corrupt) refuses it first; the CHECK's name is the error. Without `\\`, `\u` is an escape.
+ 	const escapes = (column: string): string => {
+ 		const unescaped = `replace(${column}, '\\\\', '')`;
+ 		return `(${unescaped} GLOB '*\\ud[89a-f]*' OR ${unescaped} GLOB '*\\u0000*')`;
+ 	};
+-	const check = `${tables.durableSchema}_v3_check`;
++	const check = `${tables.durableSchema}_v4_check`;
+ 	const plainIndexedStrings: readonly string[] = [
++		// Fail before conversion on upstream schema 3, which lacks the fork column and already uses plain strings.
++		`SELECT parent_conversation_id FROM ${tables.conversations} LIMIT 0`,
+ 		`CREATE TABLE ${check} (refused INTEGER
+ 			CONSTRAINT "an indexed string holds a lone surrogate or NUL, which plain text cannot keep" CHECK (refused = 0))`,
+ 		`INSERT INTO ${check} SELECT
+@@ -132,7 +140,8 @@ export function createSqliteMigrations(schema: SqliteSchema): readonly SqliteMig
+ 	return [
+ 		{ version: 1, statements: initialSchema },
+ 		{ version: 2, statements: sleepingStatus },
+-		{ version: 3, statements: plainIndexedStrings },
++		{ version: 3, statements: forks },
++		{ version: 4, statements: plainIndexedStrings },
+ 	];
+ }
+ 
+diff --git a/packages/durable/src/storage/sqlite/storage.ts b/packages/durable/src/storage/sqlite/storage.ts
+index c07ed08..7287af8 100644
+--- a/packages/durable/src/storage/sqlite/storage.ts
++++ b/packages/durable/src/storage/sqlite/storage.ts
+@@ -35,7 +35,14 @@ import type {
+ 	TaskRecord,
+ } from "../../types.ts";
+ import { nextCursor, type ScanStart, scanStart } from "../scan.ts";
+-import { CommitState, claimOf, type DocumentAction, PendingWrites, prepareDocumentActions } from "./commit.ts";
++import {
++	CommitState,
++	claimOf,
++	type DocumentAction,
++	deleteConversations,
++	PendingWrites,
++	prepareDocumentActions,
++} from "./commit.ts";
+ import { applySqliteMigrationsForSchema } from "./migrations.ts";
+ import { addressParts, isCurrentOnly, parseJson, scopeColumns } from "./rows.ts";
+ import { createSqliteSchema, type SqliteSchema } from "./schema.ts";
+@@ -57,6 +64,13 @@ export type SqliteStorageOptions = {
+ 	 * SQLite's reserved `sqlite_` prefix. Existing data is not migrated when this changes.
+ 	 */
+ 	readonly prefix?: string;
++	/**
++	 * Erase what a conversation deletion removes from the database files: the connection runs with `secure_delete`, so
++	 * every freed page is overwritten, and the WAL is truncated after each deletion, at open, and at close. Default
++	 * false: SQLite then keeps the bytes in free pages and the WAL until they are reused. Opening refuses it on a
++	 * database that refuses the pragma, such as a Durable Object's.
++	 */
++	readonly secureDelete?: boolean;
+ };
+ 
+ const cursorId = <I extends Id<string>>(cursor: Cursor | undefined): I | undefined => {
+@@ -115,17 +129,20 @@ function watchCalls(executor: SqliteExecutor, calls: CheckCalls): SqliteExecutor
+ 
+ /** Portable SQLite implementation of the Pico storage contract. */
+ export class SqliteStorage implements Storage {
++	readonly deletesConversations = true;
+ 	private readonly db: SqliteDatabase;
+ 	private readonly schema: SqliteSchema;
++	private readonly secureDelete: boolean;
+ 	private nextId: number;
+ 	private closed = false;
+ 	private closing: Promise<void> | undefined;
+ 	private admittedReads = 0;
+ 	private readsDrained: (() => void) | undefined;
+ 
+-	private constructor(db: SqliteDatabase, schema: SqliteSchema, nextId: number) {
++	private constructor(db: SqliteDatabase, schema: SqliteSchema, secureDelete: boolean, nextId: number) {
+ 		this.db = db;
+ 		this.schema = schema;
++		this.secureDelete = secureDelete;
+ 		this.nextId = nextId;
+ 	}
+ 
+@@ -138,7 +155,18 @@ export class SqliteStorage implements Storage {
+ 				`SELECT next_id, next_seq FROM ${schema.tables.durableMetadata} WHERE singleton = 1`,
+ 			);
+ 			if (metadata === undefined) throw new Error("Durable SQLite metadata is missing");
+-			return new SqliteStorage(db, schema, Number(metadata.next_id));
++			const secureDelete = options.secureDelete === true;
++			// For the whole connection: a deletion's batch also frees pages before its `DELETE`s, retiring documents and
++			// replacing rows, and so do the commits before it. Here, not at the first deletion, whose failure would fail its
++			// Session.
++			if (secureDelete) {
++				await db.exec("PRAGMA secure_delete = ON").catch((error: unknown) => {
++					throw new Error("secureDelete: this database refuses PRAGMA secure_delete", { cause: error });
++				});
++				// Frames a busy checkpoint after a deletion left, also before a crash.
++				await db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
++			}
++			return new SqliteStorage(db, schema, secureDelete, Number(metadata.next_id));
+ 		} catch (error) {
+ 			try {
+ 				await db.close();
+@@ -156,7 +184,7 @@ export class SqliteStorage implements Storage {
+ 	 * read the stored state of all batches up front and run in memory, and the accepted batches are written per table in
+ 	 * multi-row statements (`commit.ts`), so a call costs a few statements whatever its number of batches. A batch with a
+ 	 * copy reads the copy's source from the database: the batches before it are written first, so a call of many fork
+-	 * batches costs a few statements per fork.
++	 * batches costs a few statements per fork. A batch that deletes conversations is written, then the deletion runs.
+ 	 */
+ 	async commit(
+ 		batches: readonly (readonly StorageWrite[])[],
+@@ -167,13 +195,14 @@ export class SqliteStorage implements Storage {
+ 		const seqs: Seq[] = [];
+ 		let refused: { readonly error: unknown } | undefined;
+ 		let candidateNextId = this.nextId;
++		let deleted = false;
+ 		await this.db.transaction(async (transaction) => {
+ 			const metadata = await this.readMetadata(transaction);
+ 			let next = metadata.next_seq;
+ 			// A failure of the database rejects the call and rolls back the batches before it with the transaction.
+-			const state = await CommitState.read(transaction, this.schema.tables, batches);
++			let state = await CommitState.read(transaction, this.schema.tables, batches);
+ 			const pending = new PendingWrites();
+-			for (const writes of batches) {
++			for (const [index, writes] of batches.entries()) {
+ 				const checked = await this.checkBatch(transaction, state, pending, writes);
+ 				if (checked.kind === "refused") {
+ 					refused = { error: checked.refused };
+@@ -182,6 +211,16 @@ export class SqliteStorage implements Storage {
+ 				const seq = seqFromNumber(next++);
+ 				state.apply(writes, checked.actions, seq);
+ 				pending.add(writes, checked.actions, seq, state);
++				const deletions: ConversationId[] = [];
++				for (const write of writes) if (write.type === "conversation.delete") deletions.push(write.id);
++				if (deletions.length > 0) {
++					// After every other write of the batch, which may settle or retire what the deletion removes.
++					await pending.flush(transaction, this.schema.tables);
++					await deleteConversations(transaction, this.schema.tables, deletions);
++					deleted = true;
++					// The state read up front still holds what the deletion removed: the later batches check against the database.
++					state = await CommitState.read(transaction, this.schema.tables, batches.slice(index + 1));
++				}
+ 				seqs.push(seq);
+ 				candidateNextId = Math.max(candidateNextId, this.candidateNextId(writes));
+ 			}
+@@ -193,6 +232,9 @@ export class SqliteStorage implements Storage {
+ 		this.nextId = Math.max(this.nextId, candidateNextId);
+ 		// `COMMIT` returned: the stored batches are durable.
+ 		for (const [index, seq] of seqs.entries()) receive(index, seq);
++		// The deleted content left the database file; its WAL frames go too. A busy checkpoint leaves them to the next one;
++		// a failing one rejects the call after its receipts, as a storage error after `COMMIT` does.
++		if (deleted && this.secureDelete) await this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+ 		return refused === undefined
+ 			? { kind: "stored", stored: seqs.length }
+ 			: { kind: "refused", stored: seqs.length, refused: refused.error };
+@@ -278,6 +320,10 @@ export class SqliteStorage implements Storage {
+ 			clauses.push("owner_task_id = ?");
+ 			params.push(query.ownerTaskId);
+ 		}
++		if (query.parentConversationId !== undefined) {
++			clauses.push("parent_conversation_id = ?");
++			params.push(query.parentConversationId);
++		}
+ 		params.push(limit + 1);
+ 		const rows = await this.db.all<JsonRow>(
+ 			`SELECT record FROM ${this.schema.tables.conversations} WHERE ${clauses.join(" AND ")} ORDER BY id ${scan.direction} ${BOUND_LIMIT}`,
+@@ -635,7 +681,12 @@ export class SqliteStorage implements Storage {
+ 				this.readsDrained = resolve;
+ 			});
+ 		}
+-		await this.db.close();
++		try {
++			// Frames a busy checkpoint after a deletion left.
++			if (this.secureDelete) await this.db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
++		} finally {
++			await this.db.close();
++		}
+ 	}
+ 
+ 	/**

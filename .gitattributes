@@ -1,5 +1,6 @@
 # Preserve the exact formatting of upstream license texts.
 licenses/*.txt -whitespace
 
-# Keep the checksummed npm migration patch bytes stable on Windows.
+# Keep checksummed patch bytes stable on Windows.
 resources/npm-runtime/tar-v8.patch text eol=lf -whitespace
+vendor/*.patch text eol=lf -whitespace

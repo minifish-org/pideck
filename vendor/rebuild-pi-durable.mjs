@@ -6,8 +6,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
-const version = "1.7.0-pideck.1";
-const release = "fb0fe823539f6d04850f6e34748c01f01f212e1f";
+const version = "1.10.0-pideck.1";
+const release = "23b38e60d3506a7fefc2b31db65e680f4d7a8350";
 const deletionBase = "29e3fccf70859dead1b84d75ef79df058110a6f3";
 const deletionHead = "4a3eb18cb08e81b78bd7a8aea61e736acd5fb1bf";
 const deletionDiffSHA256 = "b605a10bbd2d8a5806d1be1f86977f346d8e3522210eefb7a0dd0d9c08c9733a";
@@ -15,6 +15,7 @@ const root = fileURLToPath(new URL("../", import.meta.url));
 const vendor = join(root, "vendor");
 const artifact = join(vendor, `pi-durable-${version}.tgz`);
 const installed = join(root, "node_modules");
+const deletionCompat = join(vendor, "pi-durable-delete-compat.patch");
 const localPatch = join(vendor, "pi-durable-drain.patch");
 const hash = path => createHash("sha256").update(readFileSync(path)).digest("hex");
 const json = path => JSON.parse(readFileSync(path, "utf8"));
@@ -41,13 +42,18 @@ try {
     "--header", "Accept: application/vnd.github.diff", "--output", upstreamPatch,
     `https://api.github.com/repos/earendil-works/pi/compare/${deletionBase}...${deletionHead}`]);
   assert.equal(hash(upstreamPatch), deletionDiffSHA256);
-  git("apply", "--include=packages/durable/**", upstreamPatch);
+  // Apply the pinned PR to the published source. Three files need its changes
+  // rebased on Pi's identity checks, bound limits and indexed-string migration.
+  git("apply", "--exclude=packages/durable/src/session/transaction.ts",
+    "--exclude=packages/durable/src/storage/sqlite/migrations.ts", "--exclude=packages/durable/src/storage/sqlite/storage.ts",
+    "--include=packages/durable/src/**", upstreamPatch);
+  git("apply", "--include=packages/durable/src/**", deletionCompat);
   git("apply", "--include=packages/durable/**", localPatch);
 
   const packageDirectory = join(source, "packages", "durable");
   const metadataPath = join(packageDirectory, "package.json");
   const metadata = json(metadataPath);
-  assert.equal(metadata.version, "1.7.0");
+  assert.equal(metadata.version, "1.10.0");
   const nested = join(installed, "@earendil-works", "pi-durable", "node_modules");
   for (const [name, expected] of Object.entries(metadata.dependencies)) {
     const nestedDependency = join(nested, name);
@@ -59,7 +65,8 @@ try {
   metadata.version = version;
   metadata.license = "MIT AND AGPL-3.0-only";
   metadata.files.push("LICENSE-PIDECK");
-  metadata.pideckVendor = { release, deletionBase, deletionHead, deletionDiffSHA256, drainDiffSHA256: hash(localPatch) };
+  metadata.pideckVendor = { release, deletionBase, deletionHead, deletionDiffSHA256,
+    deletionCompatSHA256: hash(deletionCompat), drainDiffSHA256: hash(localPatch) };
   writeFileSync(metadataPath, JSON.stringify(metadata, null, "\t") + "\n");
   copyFileSync(join(source, "LICENSE"), join(packageDirectory, "LICENSE"));
   copyFileSync(join(root, "LICENSE"), join(packageDirectory, "LICENSE-PIDECK"));

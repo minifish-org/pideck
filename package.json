@@ -28,9 +28,9 @@
     "sign:update": "node scripts/sign-update.mjs"
   },
   "dependencies": {
-    "@earendil-works/chord": "1.7.0",
-    "@earendil-works/pi-ai": "1.7.0",
-    "@earendil-works/pi-durable": "file:vendor/pi-durable-1.7.0-pideck.1.tgz",
+    "@earendil-works/chord": "1.10.0",
+    "@earendil-works/pi-ai": "1.10.0",
+    "@earendil-works/pi-durable": "file:vendor/pi-durable-1.10.0-pideck.1.tgz",
     "diff": "9.0.0",
     "node-pty": "1.1.0"
   },
@@ -53,6 +53,7 @@
     "github-slugger": "2.0.0",
     "lucide-react": "1.75.0",
     "mermaid": "12.3.0",
+    "node-gyp": "file:vendor/node-gyp-12.4.0-pideck.1.tgz",
     "playwright": "1.66.0-alpha-1794252756000",
     "react": "19.3.1",
     "react-dom": "19.3.1",
@@ -64,8 +65,7 @@
     "tsx": "4.23.15",
     "typescript": "7.0.2",
     "unist-util-visit": "5.2.0",
-    "vite": "8.3.8",
-    "node-gyp": "file:vendor/node-gyp-12.4.0-pideck.1.tgz"
+    "vite": "8.3.8"
   },
   "build": {
     "appId": "works.pideck.desktop",
