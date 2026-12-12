@@ -70,7 +70,7 @@ test('afterPack restores upstream CLI dependencies omitted by the normal resourc
     const browsers = JSON.parse(await readFile(join(source, 'node_modules', 'playwright-core', 'browsers.json'), 'utf8')).browsers;
     const chromium = browsers.find((browser: { name: string }) => browser.name === 'chromium').revision;
     const ffmpeg = browsers.find((browser: { name: string }) => browser.name === 'ffmpeg').revision;
-    const manifest = { schema: 2, platform: 'darwin', arch: 'arm64', nodeVersion: '22.23.5', npmVersion: '12.2.3',
+    const manifest = { schema: 2, platform: 'darwin', arch: 'arm64', nodeVersion: '22.24.0', npmVersion: '12.2.3',
       cliVersion: cli.version, playwrightVersion: core.version, browserRevision: chromium,
       node: 'node/bin/node', cli: 'node_modules/@playwright/cli/playwright-cli.js',
       playwright: 'node_modules/playwright/cli.js' };

@@ -26,10 +26,10 @@ closed before the first launch of v0.1.22 or later.
 
 ## node-gyp 12.4.0
 
-The development toolchain uses `node-gyp-12.4.0-pideck.1.tgz` so native
+The development toolchain uses `node-gyp-12.4.0-pideck.2.tgz` so native
 dependencies can build during `npm ci`. The archive contains the published
 node-gyp 12.4.0 source and license, the scoped Tar 8 header-download patch
-shared with the bundled npm, and a pinned Tar 8.1.4 dependency. The patch
+for Electron's rebuild tool, and a pinned Tar 8.1.7 dependency. The patch
 keeps the full download flowing through the checksum before the headers
 are installed. See [upstream node-gyp #3396](https://github.com/nodejs/node-gyp/pull/3396).
 

@@ -13,14 +13,14 @@ import { validateInstalledLicenses } from "./licenses.mjs";
 import { prepareUpdaterAssets } from "./update-assets.mjs";
 
 const projectDirectory = fileURLToPath(new URL("..", import.meta.url));
-const nodeVersion = "22.23.5";
-// Official https://nodejs.org/dist/v22.23.5/SHASUMS256.txt, pinned with the runtime.
+const nodeVersion = "22.24.0";
+// Official https://nodejs.org/dist/v22.24.0/SHASUMS256.txt, pinned with the runtime.
 const nodeChecksums = {
-  "darwin-arm64": "e7131995759b61a0170b646010d2ad35a5d37b4cb0d471f3e8317eac6f742f3d",
-  "darwin-x64": "c53383238206b9ae4db23c5d8a63645e2e753bec8ab51a49cc81939aa64e9422",
-  "linux-arm64": "8bd3dc69eee8f3f226315a80d7d1d4faccf217a4c8fae500168ac2e38f3bdba3",
-  "linux-x64": "c54118104acc524633b5abe106bbf44a53126ec8b4e5fa105cb92b5d7de8a1a1",
-  "win32-x64": "4a191082e9706866830379d577d2cc8a50c776fcd9436a8d061b063ed0d9a0e3",
+  "darwin-arm64": "3c50870c74752340f1413be9b5005f1b1d71dbbe8e1a890a9425568614a75b5b",
+  "darwin-x64": "c31d8e8e0312aa534472f9bbc08745cc00df11ec32038a29a52c34a486478741",
+  "linux-arm64": "c43161714546e5d65752727747aa2cec49248b03429bc26d406a8c1b097cee85",
+  "linux-x64": "041b90ba23e6cdf953295aa9eb437e4eba1e161eb492d52b63c1860ae428a463",
+  "win32-x64": "4263b6f719b291ceec663d4416100e745429f3981e76eb97d362409e635e3366",
 };
 const targetNames = { darwin: "mac", linux: "linux", win32: "win" };
 

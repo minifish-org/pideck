@@ -8,8 +8,8 @@ import { fileURLToPath } from 'node:url';
 import { patchNodeGyp } from '../scripts/prepare-build-toolchain.mjs';
 
 const upstream = '12.4.0';
-const version = '12.4.0-pideck.1';
-const tarVersion = '8.1.4';
+const version = '12.4.0-pideck.2';
+const tarVersion = '8.1.7';
 const integrity = 'OMcPNvqTCFUnNaBlmdgq+lfNqY7gTiSmNRDjY3uAXRyudeKZEZxu3CLtjMQrx4zZxCX2b/mpNqTtwuCJgXhHkw==';
 const hash = (path, algorithm, format) => createHash(algorithm).update(readFileSync(path)).digest(format);
 const artifact = fileURLToPath(new URL(`node-gyp-${version}.tgz`, import.meta.url));

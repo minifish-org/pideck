@@ -17,7 +17,7 @@ const { prepareUpdaterAssets, prepareUpdaterTools, publishUpdaterAssets, validat
 const manifest = {
   schema: 1, platform: 'darwin', arch: 'arm64', sparkleVersion: '2.10.1',
   sparkleArchiveSha256: '1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27',
-  electronVersion: '45.5.0', electronHeadersSha256: '6b1293280e4edd9a106ca34e22ffeb1c5cadeee5b474c5ac8b180fbf20eac81d',
+  electronVersion: '45.7.0', electronHeadersSha256: '3d6e985f75983d473fc1f027c03ceb37b00be5b24bacd8449a502683933459d9',
   napiVersion: 8, minimumSystemVersion: '14.0', framework: 'Frameworks/Sparkle.framework',
   native: 'Resources/native/pideck-sparkle.node',
 };

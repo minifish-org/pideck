@@ -6,7 +6,7 @@ integrity before extraction.
 
 The adjacent production metadata and lockfile rebuild npm's dependency tree
 with `npm ci --ignore-scripts --omit=dev`. Glob 14.0.6, minimatch 11.0.10 and
-tar 8.1.4 are pinned through overrides. Development workspaces and scripts
+tar 8.1.7 are pinned through overrides. Development workspaces and scripts
 are omitted from this installed metadata.
 
 While npm's [tar 8 migration](https://github.com/npm/cli/issues/10404) is
@@ -16,13 +16,12 @@ pending, Pideck applies these changes to the released runtime:
 - [pacote](https://github.com/fabenejr/pacote/commit/c8d6f938467e9ead64e68e58a0de114ee3a54219),
   with full gzip checksum verification and tar's decompression ratio limit
   retained through the end of the download
-- [node-gyp](https://github.com/petervdv/node-gyp/commit/2fa51a3c4de3353195ff9f3bf37965365314110b),
-  using the same build patch as Electron's toolchain to verify every byte
-  of the response, including bytes received after the tar reader finishes
+- [node-gyp 13.2.0](https://github.com/nodejs/node-gyp/releases/tag/v13.2.0)
+  with built-in tar 8 support and full download verification
 
 `tar-v8.json` records the SHA-256 of the ordered patch and the exact source
 bytes before and after each change. Preparation fails if a version or patch
-changes those bytes. The shared node-gyp patch checks its own source hashes.
+changes those bytes. The npm lockfile pins the official node-gyp package.
 Replace the temporary patch with an upstream npm release
 that has completed the migration.
 

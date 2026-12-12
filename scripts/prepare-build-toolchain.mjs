@@ -1,7 +1,8 @@
 import { createHash } from 'node:crypto';
 import { readFileSync, writeFileSync } from 'node:fs';
 
-// Remove with the override once upstream node-gyp has landed its Tar 8 migration.
+// Electron's rebuild tool still targets node-gyp 12. Remove this backport
+// when it supports the upstream Tar 8 implementation in node-gyp 13.2+.
 // https://github.com/nodejs/node-gyp/pull/3396
 const hash = text => createHash('sha256').update(text).digest('hex');
 

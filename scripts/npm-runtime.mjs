@@ -9,7 +9,6 @@ import { fileURLToPath } from "node:url";
 import { applyPatch, parsePatch } from "diff";
 import { x as extractTar } from "tar";
 import { prepareInstalledLicenses } from "./licenses.mjs";
-import { patchNodeGyp } from "./prepare-build-toolchain.mjs";
 
 export const npmVersion = "12.2.3";
 // https://registry.npmjs.org/npm/12.2.3 dist.integrity. Verify before extraction.
@@ -106,7 +105,6 @@ export async function prepareNpmRuntime(nodeDirectory, cacheDirectory, projectDi
     await Promise.all(["user.npmrc", "global.npmrc"].map(name => writeFile(join(bootstrap, name), "")));
     await ci(bootstrap, runtime, cacheDirectory, platform, arch);
     await applyNpmTarMigration(runtime, metadata);
-    patchNodeGyp(join(runtime, "node_modules", "node-gyp", "lib", "install.js"));
     await cp(join(metadata, "README.md"), join(runtime, "PIDECK-DISTRIBUTION.txt"));
     await prepareInstalledLicenses(runtime, projectDirectory);
     const destination = platform === "win32" ? join(nodeDirectory, "node_modules", "npm") : join(nodeDirectory, "lib", "node_modules", "npm");
