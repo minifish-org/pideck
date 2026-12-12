@@ -4,7 +4,16 @@ Pideck is a local coding workspace powered by Pi Durable. Open a project in the 
 
 ## Install and requirements
 
-Download [Pideck for Apple Silicon](https://github.com/minifish-org/pideck/releases/latest) on macOS 14 or later. Open the DMG, drag Pideck to Applications, and launch it from there. Starting with v0.1.21, the app and disk image are signed with Developer ID Application and notarized by Apple. The ZIP contains the same app with its notarization ticket attached. Each [release](https://github.com/minifish-org/pideck/releases) includes SHA-256 checksums and build details.
+On Apple Silicon with macOS 14 or later, install from the [Minifish Homebrew tap](https://github.com/minifish-org/homebrew-tap) or [download the DMG](https://github.com/minifish-org/pideck/releases/latest) and drag Pideck to Applications.
+
+```sh
+brew install --cask minifish-org/tap/pideck
+open -a Pideck
+```
+
+Both methods install the same app with in-app updates. To upgrade through Homebrew, quit Pideck and run `brew update` followed by `brew upgrade --cask pideck`. If you already installed the identical release manually, `brew install --cask --adopt minifish-org/tap/pideck` lets Homebrew manage that copy. If the versions differ, update in Pideck first.
+
+Starting with v0.1.21, the app and disk image are signed with Developer ID Application and notarized by Apple. The ZIP contains the same app with its notarization ticket attached. Each [release](https://github.com/minifish-org/pideck/releases) includes SHA-256 checksums and build details.
 
 Install Git and keep it on `PATH` for change review. Windows also needs [Git for Windows](https://gitforwindows.org/) with Git Bash for the agent's `bash` tool; PowerShell alone does not provide that tool. Packaged builds include their own Node.js, npm, npx, and Playwright CLI, so a separate Node.js installation is unnecessary for normal packaged use. The first browser task needs an internet connection to obtain Playwright's matching browser and FFmpeg directly from their upstream download services; later tasks reuse the application-data cache.
 
@@ -191,6 +200,12 @@ Run `node scripts/smoke-native.mjs` on macOS after packaging for windowless work
 On macOS, packaging lets electron-builder select an available signing certificate and respects explicit signing configuration and supported `CSC_*` inputs. With no signing configuration and no usable macOS application identity, the local packaging script sets `mac.sign.identity` to `-` for ad-hoc signing. It uses the pinned builder's identity filtering, so an iOS-only certificate does not suppress the fallback. A failed identity lookup stops packaging. An ad-hoc development bundle is not a Developer ID signed or notarized release.
 
 On macOS, `npm run smoke:credentials` enters a dummy key through the packaged desktop app in a disposable profile, checks the file owner and mode, and verifies that the app can send authenticated requests to a local fixture after restarting. Use `-- --app /path/to/Pideck.app` to test a different package output directory.
+
+### Homebrew releases
+
+Upload all assets to a draft before publishing it as the latest stable GitHub release. [Update Homebrew cask](https://github.com/minifish-org/pideck/actions/workflows/homebrew.yml) checks the arm64 DMG against GitHub's digest and `SHA256SUMS`, verifies its Developer ID signature and notarization ticket, then audits the [cask](https://github.com/minifish-org/homebrew-tap/blob/main/Casks/pideck.rb). Only the publish job uses the `homebrew-tap` environment's `HOMEBREW_TAP_DEPLOY_KEY`. It updates the version and SHA-256 in `Casks/pideck.rb`.
+
+To retry, run that workflow from `main`. It always reads the latest stable release and refuses downgrades or a different checksum for the same version. If a future release job publishes with GitHub's built-in `GITHUB_TOKEN`, [dispatch the cask workflow explicitly](https://docs.github.com/en/actions/concepts/security/github_token#when-github_token-triggers-workflow-runs).
 
 ## License and source
 

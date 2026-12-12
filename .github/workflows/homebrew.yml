@@ -1,0 +1,97 @@
+name: Update Homebrew cask
+
+on:
+  release:
+    types: [published, released]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pideck-homebrew
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: >-
+      github.repository == 'minifish-org/pideck' &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+       (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease))
+    runs-on: macos-15
+    timeout-minutes: 15
+    outputs:
+      version: ${{ steps.image.outputs.version }}
+      sha256: ${{ steps.image.outputs.sha256 }}
+      before: ${{ steps.image.outputs.before }}
+      after: ${{ steps.image.outputs.after }}
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      HOMEBREW_NO_ANALYTICS: "1"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: main
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version-file: .nvmrc
+      - name: Check the latest stable DMG and prepare the cask
+        id: image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          brew tap minifish-org/tap
+          node scripts/update-homebrew-cask.mjs "$(brew --repository minifish-org/tap)/Casks/pideck.rb"
+      - name: Audit the candidate without write access
+        run: |
+          if brew command trust >/dev/null 2>&1; then
+            brew trust --cask minifish-org/tap/pideck
+          fi
+          brew audit --cask --strict minifish-org/tap/pideck
+
+  publish:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    environment: homebrew-tap
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: minifish-org/homebrew-tap
+          ref: main
+          fetch-depth: 0
+          ssh-key: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
+      - name: Publish only the audited Pideck cask
+        env:
+          VERSION: ${{ needs.verify.outputs.version }}
+          SHA256: ${{ needs.verify.outputs.sha256 }}
+          BEFORE: ${{ needs.verify.outputs.before }}
+          AFTER: ${{ needs.verify.outputs.after }}
+        run: |
+          set -euo pipefail
+          [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$SHA256" =~ ^[0-9a-f]{64}$ ]]
+          [[ "$BEFORE" =~ ^[0-9a-f]{64}$ && "$AFTER" =~ ^[0-9a-f]{64}$ ]]
+          cask=Casks/pideck.rb
+          [[ -f "$cask" && ! -L "$cask" ]]
+          if echo "$AFTER  $cask" | shasum -a 256 --check --status -; then
+            echo "Pideck $VERSION is already current."
+            git push --dry-run origin HEAD:main
+            exit 0
+          fi
+          # Reject concurrent edits to Pideck, but allow unrelated tap updates.
+          echo "$BEFORE  $cask" | shasum -a 256 --check -
+          {
+            head -n 1 "$cask"
+            printf '  version "%s"\n  sha256 "%s"\n' "$VERSION" "$SHA256"
+            tail -n +4 "$cask"
+          } > "$RUNNER_TEMP/pideck.rb"
+          mv "$RUNNER_TEMP/pideck.rb" "$cask"
+          echo "$AFTER  $cask" | shasum -a 256 --check -
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -m "Update Pideck to $VERSION" -- "$cask"
+          git pull --rebase origin main
+          echo "$AFTER  $cask" | shasum -a 256 --check -
+          git push origin HEAD:main
