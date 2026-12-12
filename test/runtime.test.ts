@@ -150,12 +150,18 @@ test("native provider catalog and host credentials determine model availability"
     assert.ok(runtime.models.getProviders().length > 20);
     assert.ok(models.some(model => model.provider === "google" && model.contextWindow));
     for (const provider of ["openai", "azure", "openai-codex"]) {
-      for (const id of ["gpt-6.2-astra", "gpt-6.2-sol"]) {
+      for (const id of ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"]) {
         const model = models.find(candidate => candidate.provider === provider && candidate.id === id);
         assert.ok(model, `${provider}/${id} is missing from the native catalog`);
         assert.ok(model.thinking.includes("medium"));
         assert.ok(!model.thinking.includes("off"));
       }
+    }
+    for (const [id, effort] of [["qwen3.8-flash", "xhigh"], ["deepseek-v4-pro", "high"]] as const) {
+      const model = models.find(candidate => candidate.provider === "qwen-token-plan" && candidate.id === id);
+      assert.ok(model, `qwen-token-plan/${id} is missing from the native catalog`);
+      assert.ok(model.thinking.includes("off"), `qwen-token-plan/${id} must allow turning thinking off`);
+      assert.ok(model.thinking.includes(effort));
     }
     assert.equal(await hasOpenAI(), true);
     delete process.env.OPENAI_API_KEY;
